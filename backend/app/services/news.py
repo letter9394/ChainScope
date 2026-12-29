@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import html
 import json
@@ -6,12 +7,13 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import Settings
 from app.models import NewsArticle, NewsResponse, NewsTranslationResponse
-from app.services.cache import cache
+from app.services.cache import cache, shared_read
 from app.services.market import SUPPORTED_ASSETS
 
 
@@ -39,6 +41,7 @@ class RawNews:
     description: str
     published_at: str
     image_url: str | None
+    source: str = "CoinDesk"
 
 
 def _plain_text(value: str | None) -> str:
@@ -57,13 +60,13 @@ def _iso_date(value: str | None) -> str:
         return datetime.now(UTC).isoformat()
 
 
-def parse_rss(xml_text: str) -> list[RawNews]:
+def parse_rss(xml_text: str, source: str = "CoinDesk") -> list[RawNews]:
     root = ET.fromstring(xml_text)
     articles: list[RawNews] = []
     for item in root.findall("./channel/item"):
         title = _plain_text(item.findtext("title"))
         url = _plain_text(item.findtext("link"))
-        if not title or not url:
+        if not title or not url.startswith(("https://", "http://")):
             continue
         image_url = None
         for child in item:
@@ -79,6 +82,7 @@ def parse_rss(xml_text: str) -> list[RawNews]:
                 description=_plain_text(item.findtext("description")),
                 published_at=_iso_date(item.findtext("pubDate")),
                 image_url=image_url,
+                source=source,
             )
         )
     return articles
@@ -110,7 +114,7 @@ def analyze_with_rules(article: RawNews) -> NewsArticle:
         id=hashlib.sha256(article.url.encode("utf-8")).hexdigest()[:16],
         title=article.title,
         url=article.url,
-        source="CoinDesk",
+        source=article.source,
         published_at=article.published_at,
         image_url=article.image_url,
         summary=summary,
@@ -174,6 +178,45 @@ async def _analyze_with_ai(
     return list(by_id.values())
 
 
+_BACKUP_FEEDS = (
+    ("Decrypt", "https://decrypt.co/feed"),
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("The Block", "https://www.theblock.co/rss.xml"),
+)
+
+
+async def _fetch_feed(settings: Settings, key: str) -> list[RawNews]:
+    primary = settings.news_rss_url
+    host = urlsplit(primary).hostname or ""
+    name = "CoinDesk" if host in {"www.coindesk.com", "coindesk.com"} else host
+    feeds = [(name, primary)] + [(label, url) for label, url in _BACKUP_FEEDS if url != primary]
+    timeout = min(settings.request_timeout_seconds, 3.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        for label, url in feeds:
+            try:
+                async with asyncio.timeout(timeout):
+                    response = await client.get(
+                        url, headers={"Accept": "application/rss+xml, application/xml", "User-Agent": "ChainScope/0.1"},
+                    )
+                    response.raise_for_status()
+                    articles = parse_rss(response.text, source=label)
+            except (httpx.HTTPError, TimeoutError, ET.ParseError, ValueError):
+                continue
+            if articles:
+                cache.set(key, articles, settings.news_cache_seconds)
+                return articles
+    raise RuntimeError("News sources are temporarily unavailable")
+
+
+async def _shared_feed(settings: Settings) -> list[RawNews]:
+    # The dashboard and the risk calculation request the same RSS feed on first visit.
+    key = f"news-feed:{settings.news_rss_url}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    return await shared_read(key, lambda: _fetch_feed(settings, key))
+
+
 async def get_news(
     settings: Settings,
     coin_id: str | None = None,
@@ -182,22 +225,12 @@ async def get_news(
     if coin_id is not None and coin_id not in COIN_KEYWORDS:
         raise ValueError(f"Unsupported coin: {coin_id}")
 
-    cache_key = f"news:{coin_id or 'all'}:{limit}:{bool(settings.ai_api_key)}"
+    cache_key = f"news:{settings.news_rss_url}:{coin_id or 'all'}:{limit}:{bool(settings.ai_api_key)}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
 
-    try:
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, follow_redirects=True) as client:
-            response = await client.get(
-                settings.news_rss_url,
-                headers={"Accept": "application/rss+xml, application/xml", "User-Agent": "ChainScope/0.1"},
-            )
-            response.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise RuntimeError("News source is temporarily unavailable") from exc
-
-    raw_articles = parse_rss(response.text)
+    raw_articles = await _shared_feed(settings)
     if coin_id:
         keywords = COIN_KEYWORDS[coin_id]
         filtered = [
@@ -216,7 +249,7 @@ async def get_news(
         notice=(
             "AI摘要已启用，分析结果保留原始新闻链接供核对。"
             if mode == "ai"
-            else "当前使用关键词规则分析；配置AI服务后将自动生成中文摘要。"
+            else "情绪标签根据英文标题和摘要中的关键词生成，可能与原文语境有出入。"
         ),
     )
     cache.set(cache_key, result, settings.news_cache_seconds)

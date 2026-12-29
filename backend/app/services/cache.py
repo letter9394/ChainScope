@@ -1,6 +1,8 @@
+import asyncio
 import time
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 
 @dataclass
@@ -35,4 +37,26 @@ class TTLCache:
 
 
 cache = TTLCache()
+
+
+_T = TypeVar("_T")
+_inflight: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task[Any]] = {}
+
+
+async def shared_read(key: str, fetch: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Share public reads across request-scoped clients on the same event loop."""
+    identity = (asyncio.get_running_loop(), key)
+    task = _inflight.get(identity)
+    if task is None or task.done():
+        task = asyncio.create_task(fetch())
+        _inflight[identity] = task
+
+        def finished(done: asyncio.Task[Any]) -> None:
+            if _inflight.get(identity) is done:
+                del _inflight[identity]
+            if not done.cancelled():
+                done.exception()  # Consume failures even when all callers have disconnected.
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
 

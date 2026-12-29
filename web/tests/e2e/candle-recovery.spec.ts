@@ -23,7 +23,9 @@ function candles(url: URL, last: number, provider = "Binance Spot") {
   };
 }
 
-async function openChart(page: Page, respond: (route: Route, url: URL, full: boolean) => Promise<void>) {
+type CandleResponder = (route: Route, url: URL, full: boolean) => Promise<void>;
+
+async function startChart(page: Page, respond: CandleResponder) {
   await page.clock.install({ time: new Date(now) });
   await page.routeWebSocket(/.*/, () => {});
   await page.route("https://**/*", (route) => route.abort());
@@ -41,8 +43,80 @@ async function openChart(page: Page, respond: (route: Route, url: URL, full: boo
     return route.fulfill({ status: 401, json: { detail: "未登录" } });
   });
   await page.goto("/");
+}
+
+async function openChart(page: Page, respond: CandleResponder) {
+  await startChart(page, respond);
   await expect(page.locator(".ohlc-strip")).toContainText("1299.50");
 }
+
+test("retries a stalled first history request before starting incremental polls", async ({ page }) => {
+  const limits: number[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await startChart(page, async (route, url, full) => {
+    limits.push(Number(url.searchParams.get("limit")));
+    const first = limits.length === 1;
+    if (first) await pending;
+    await route.fulfill({ json: candles(url, first ? 800 : full ? 299 : 300) });
+  });
+  await expect.poll(() => limits).toEqual([300]);
+  await page.clock.fastForward(15_100);
+  const error = page.locator(".chart-state-error");
+  await expect(error).toContainText("K 线请求超时，3 秒后自动重试");
+  await expect(error.getByRole("button", { name: "重试" })).toBeVisible();
+  expect(limits).toEqual([300]);
+  await page.clock.fastForward(3_100);
+  await expect(page.locator(".ohlc-strip")).toContainText("1299.50");
+  await expect(error).toHaveCount(0);
+  release();
+  await page.clock.fastForward(2_100);
+  await expect(page.locator(".ohlc-strip")).toContainText("1300.50");
+  expect(limits.slice(0, 3)).toEqual([300, 300, 2]);
+});
+
+test("backs off repeated first-load failures and lets a manual retry replace the timer", async ({ page }) => {
+  let fullRequests = 0;
+  let ready = false;
+  await startChart(page, async (route, url, full) => {
+    if (full) fullRequests += 1;
+    if (!ready) return route.fulfill({ status: 503, json: { detail: "服务启动中" } });
+    return route.fulfill({ json: candles(url, 299) });
+  });
+  const error = page.locator(".chart-state-error");
+  for (const seconds of [3, 8, 20]) {
+    await expect(error).toContainText(`服务启动中，${seconds} 秒后自动重试`);
+    await page.clock.fastForward(seconds * 1000 + 100);
+  }
+  await expect(error).toContainText("60 秒后自动重试");
+  await page.clock.fastForward(30_000);
+  expect(fullRequests).toBe(4);
+  ready = true;
+  await error.getByRole("button", { name: "重试" }).click();
+  // Move off the recovered canvas so the OHLC strip shows the newest candle.
+  await page.mouse.move(0, 0);
+  await expect(page.locator(".ohlc-strip")).toContainText("1299.50");
+  await page.clock.fastForward(35_000);
+  await expect(page.locator(".incremental-status")).toHaveClass(/live/);
+  expect(fullRequests).toBe(5);
+});
+
+test("drops a scheduled history retry when the timeframe changes", async ({ page }) => {
+  const history: string[] = [];
+  await startChart(page, async (route, url, full) => {
+    const interval = url.searchParams.get("interval")!;
+    if (full) history.push(interval);
+    const data = candles(url, 500);
+    if (interval === "15m") data.asset_id = "ethereum";
+    return route.fulfill({ json: data });
+  });
+  await expect(page.locator(".chart-state-error")).toContainText("K 线数据不完整");
+  await page.getByRole("button", { name: "5分", exact: true }).click();
+  await expect(page.locator(".ohlc-strip")).toContainText("1500.50");
+  await page.clock.fastForward(5_000);
+  await expect(page.locator(".incremental-status")).toHaveClass(/live/);
+  expect(history).toEqual(["15m", "5m"]);
+});
 
 test("rebuilds history across a gap without displaying a partial series", async ({ page }) => {
   let fullRequests = 0;

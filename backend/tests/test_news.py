@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 
@@ -53,6 +55,61 @@ def test_rss_parser_extracts_items() -> None:
     result = parse_rss(xml)
     assert len(result) == 1
     assert result[0].description == "Market details."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("primary", [503, "invalid xml", "<rss><channel/></rss>"])
+async def test_news_falls_back_once_and_attributes_source(
+    monkeypatch: pytest.MonkeyPatch, primary: int | str,
+) -> None:
+    hosts: list[str] = []
+    settings = Settings(news_rss_url="https://news.example/feed", ai_api_key=None)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        await asyncio.sleep(0)
+        if request.url.host == "news.example":
+            return httpx.Response(primary) if isinstance(primary, int) else httpx.Response(200, text=primary)
+        return httpx.Response(200, text="""<rss><channel>
+        <item><title>Bitcoin update</title><link>https://decrypt.co/a</link></item>
+        <item><title>Ethereum update</title><link>https://decrypt.co/b</link></item>
+        <item><title>Bitcoin story</title><link>javascript:alert(1)</link></item>
+        </channel></rss>""")
+
+    news_service.cache.clear()
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    btc, eth = await asyncio.gather(
+        news_service.get_news(settings, "bitcoin"), news_service.get_news(settings, "ethereum"),
+    )
+    assert [(item.source, item.url) for item in btc.articles] == [("Decrypt", "https://decrypt.co/a")]
+    assert [item.url for item in eth.articles] == ["https://decrypt.co/b"]
+    assert len((await news_service.get_news(settings)).articles) == 2
+    assert hosts == ["news.example", "decrypt.co"]
+    news_service.cache.clear()
+
+
+@pytest.mark.anyio
+async def test_news_can_retry_after_all_sources_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(news_rss_url="https://news.example/rss", ai_api_key=None)
+    recovered = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not recovered:
+            raise httpx.ReadTimeout("unavailable")
+        return httpx.Response(200, text="""<rss><channel>
+            <item><title>Market update</title><link>https://news.example/story</link></item>
+        </channel></rss>""")
+
+    news_service.cache.clear()
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        await news_service.get_news(settings)
+    recovered = True
+    articles = (await news_service.get_news(settings)).articles
+    assert articles[0].source == "news.example"
+    news_service.cache.clear()
 
 
 @pytest.mark.anyio

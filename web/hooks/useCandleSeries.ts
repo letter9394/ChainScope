@@ -14,6 +14,8 @@ type ChartState = {
 
 const HISTORY = 300;
 const TIMEOUT_MS = 15_000;
+// Give a cold server a few chances to wake, then probe at most once a minute.
+const HISTORY_RETRY_MS = [3_000, 8_000, 20_000, 60_000];
 const intervalSeconds: Record<CandleInterval, number> = {
   "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
   "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800,
@@ -33,7 +35,7 @@ function validate(series: CandleSeries, assetId: string, interval: CandleInterva
       || ![bar.open, bar.close, bar.high, bar.low].every((price) => Number.isFinite(price) && price > 0)
       || bar.high < Math.max(bar.open, bar.close) || bar.low > Math.min(bar.open, bar.close)
       || !Number.isFinite(bar.volume) || bar.volume < 0)) {
-    throw new Error("K 线数据不完整，请重试");
+    throw new Error("K 线数据不完整");
   }
 }
 
@@ -66,6 +68,7 @@ export function useCandleSeries(
     let pending: AbortController | undefined;
     let timer: number | undefined;
     let current: CandleSeries | null = null;
+    let failures = 0;
 
     async function load(limit: number) {
       const controller = new AbortController();
@@ -77,7 +80,7 @@ export function useCandleSeries(
         validate(result, assetId, interval);
         return result;
       } catch (reason) {
-        if (controller.signal.aborted) throw new Error("K 线请求超时，请重试");
+        if (controller.signal.aborted) throw new Error("K 线请求超时");
         throw reason;
       } finally {
         window.clearTimeout(timeout);
@@ -86,6 +89,8 @@ export function useCandleSeries(
     }
 
     async function refresh() {
+      if (stopped) return;
+      if (!current) setState(null);
       try {
         const result = await load(current ? 2 : HISTORY);
         if (stopped) return;
@@ -112,8 +117,12 @@ export function useCandleSeries(
       } catch (reason) {
         if (stopped) return;
         if (!current) {
-          const error = reason instanceof Error ? reason.message : "K 线数据加载失败";
-          setState({ key, series: null, status: "failed", error });
+          const delay = HISTORY_RETRY_MS[Math.min(failures, HISTORY_RETRY_MS.length - 1)];
+          failures += 1;
+          const message = reason instanceof Error ? reason.message : "K 线数据加载失败";
+          const error = `${message}，${delay / 1000} 秒后自动重试。`;
+          setState({ key, series: null, status: "retrying", error });
+          timer = window.setTimeout(refresh, delay);
           return;
         }
         setState({ key, series: current, status: "retrying", error: null });
@@ -124,7 +133,6 @@ export function useCandleSeries(
       timer = window.setTimeout(refresh, delay);
     }
 
-    setState(null);
     void refresh();
     return () => {
       stopped = true;

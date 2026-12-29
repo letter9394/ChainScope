@@ -703,10 +703,18 @@ test("visitors can open and share public asset links without account parameters"
       configurable: true, value: { writeText: async () => { throw new Error("not allowed"); } },
     });
   });
+  const assetRequests: string[] = [];
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) assetRequests.length = 0;
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/")) assetRequests.push(url.pathname + url.search);
+  });
   await page.goto("/?asset=eth&private=keep-out#chart");
   await expect(page.locator(".chart-panel h2")).toHaveText("Ethereum K线图");
   await expect(page.locator(".risk-title h2")).toContainText("ETH");
   await expect(page.locator("#news .kicker")).toContainText("ETH");
+  await expect.poll(() => assetRequests.some(path => path.includes("/ethereum/candles"))).toBe(true);
+  expect(assetRequests.filter(path => path.includes("bitcoin"))).toEqual([]);
   await page.getByRole("button", { name: "分享 ETH" }).click();
   await expect(page.getByLabel("手动复制行情链接")).toHaveValue(`${new URL(page.url()).origin}/?asset=ETH`);
   await page.getByRole("button", { name: /SOL Solana/ }).click();

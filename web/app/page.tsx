@@ -131,7 +131,9 @@ function evaluationFeedback(result: AlertEvaluationResponse, createdId?: number)
 export default function Home() {
   const [markets, setMarkets] = useState<MarketCoin[]>([]);
   const [selectedId, setSelectedId] = useState("bitcoin");
-  const { risk, news } = useAssetDetails(selectedId);
+  const [assetReady, setAssetReady] = useState(false);
+  // Resolve the public link before issuing asset-specific requests.
+  const { risk, news } = useAssetDetails(assetReady ? selectedId : null);
   const [draftCoin, setDraftCoin] = useState("bitcoin");
   const [returnToAlerts, setReturnToAlerts] = useState(false);
   const [marketError, setMarketError] = useState(false);
@@ -156,7 +158,7 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [chartQuote, setChartQuote] = useState<LatestChartQuote | null>(null);
   const liveMarketStatus = useLiveCryptoPrices(setMarkets);
-  const liquidationStats = useLiquidationStream(selectedId);
+  const liquidationStats = useLiquidationStream(assetReady ? selectedId : "");
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
@@ -165,6 +167,7 @@ export default function Home() {
       setSelectedId(target.id);
       if (target.id !== "gold") setDraftCoin(target.id);
     }
+    setAssetReady(true);
     setPasswordResetToken(query.get("reset_token"));
     setEmailVerificationToken(query.get("verify_email_token"));
   }, []);
@@ -651,7 +654,7 @@ export default function Home() {
             <button key={asset.id} type="button" className={`market-card missing-quote ${selectedId === asset.id ? "active" : ""}`}
               aria-pressed={selectedId === asset.id} onClick={() => setSelectedId(asset.id)}>
               <strong>{asset.symbol} {asset.name}</strong>
-              <span>{loadingMarkets && !marketError && !markets.length ? "正在获取报价…" : asset.id === "gold" ? "现货报价暂缺" : "报价暂缺"}</span>
+              <span>{loadingMarkets && !marketError ? "正在获取报价…" : asset.id === "gold" ? "现货报价暂缺" : "报价暂缺"}</span>
               <small>查看{asset.id === "gold" ? "黄金" : asset.symbol} K 线 →</small>
             </button>
           );
@@ -692,7 +695,7 @@ export default function Home() {
           </div>
           {watchlistError && <p className="feed-warning" role="alert">{watchlistError}</p>}
           <ChartErrorBoundary resetKey={selectedId}>
-            {selectedId === "gold" ? (
+            {!assetReady ? <p role="status">正在打开行情…</p> : selectedId === "gold" ? (
               <GoldChart onLatestQuoteChange={setChartQuote} />
             ) : (
               <CandlestickChart
@@ -703,7 +706,7 @@ export default function Home() {
             )}
           </ChartErrorBoundary>
         </div>
-        <RiskPanel risk={risk.data} loading={risk.pending} failed={risk.failed}
+        <RiskPanel risk={risk.data} loading={!assetReady || risk.pending} failed={risk.failed}
           onRetry={risk.retry} unavailable={selectedId === "gold"} />
       </section>
 
@@ -714,7 +717,7 @@ export default function Home() {
         unavailable={selectedId === "gold"}
       />
 
-      <NewsPanel key={selectedId} symbol={selectedAsset.symbol} news={news.data} loading={news.pending} failed={news.failed} onRetry={news.retry} />
+      <NewsPanel key={selectedId} symbol={selectedAsset.symbol} news={news.data} loading={!assetReady || news.pending} failed={news.failed} onRetry={news.retry} />
 
       <AlertCenter
         key={user === null ? "guest" : "session"}

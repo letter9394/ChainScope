@@ -1,5 +1,7 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 
 from app.config import Settings
@@ -36,7 +38,7 @@ async def test_market_snapshot_falls_back_when_coingecko_is_unavailable(
     monkeypatch.setattr(client, "_get_binance_markets", binance_snapshot)
     monkeypatch.setattr(client, "_get_gold_market", no_gold)
 
-    cache.set("markets:usd:last-good", [fallback[0]], 3_600)
+    cache.set(client._key("markets:usd:last-good"), [fallback[0]], 3_600)
     result = await client.get_markets()
 
     assert [market.symbol for market in result] == ["BTC", "ETH", "SOL"]
@@ -49,7 +51,7 @@ async def test_emergency_snapshot_is_marked_stale_and_not_recached(monkeypatch: 
     cache.clear()
     client = CoinGeckoClient(Settings())
     cached = MarketCoin(id="bitcoin", symbol="BTC", name="Bitcoin", current_price=80_000)
-    cache.set("markets:usd:last-good", [cached], 3_600)
+    cache.set(client._key("markets:usd:last-good"), [cached], 3_600)
 
     async def malformed(*args, **kwargs):
         return [{"id": "bitcoin", "current_price": "invalid"}]
@@ -61,7 +63,7 @@ async def test_emergency_snapshot_is_marked_stale_and_not_recached(monkeypatch: 
     monkeypatch.setattr(client, "_get_binance_markets", unavailable)
     result = await client._get_crypto_markets()
     assert result[0].is_stale and not cached.is_stale
-    assert cache.get("markets:usd:crypto") is None
+    assert cache.get(client._key("markets:usd:crypto")) is None
     cache.clear()
     with pytest.raises(MarketDataError):
         await client._get_crypto_markets()
@@ -332,4 +334,135 @@ async def test_backup_candles_keep_original_timestamp_and_expose_staleness(
     assert backup.candles == original.candles
     failed = False
     assert not (await client.get_candles(asset_id, "1m", 2)).is_stale
+    cache.clear()
+
+
+@pytest.mark.anyio
+async def test_binance_prefers_the_recent_working_endpoint_only_for_the_same_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache.clear()
+    settings = Settings(
+        binance_market_url="https://first.example",
+        binance_market_fallback_urls="https://second.example",
+    )
+    calls: list[str] = []
+    clients: list[httpx.AsyncClient] = []
+
+    async def get(self, url, **kwargs):
+        calls.append(httpx.URL(url).host)
+        clients.append(self)
+        status = 503 if calls[-1] == "first.example" else 200
+        return httpx.Response(status, request=httpx.Request("GET", url), json=[[1]])
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    await CoinGeckoClient(settings)._get_binance("/api/v3/klines", {})
+    assert calls == ["first.example", "second.example"]
+    assert clients[0] is clients[1]
+    await CoinGeckoClient(settings)._get_binance("/api/v3/klines", {})
+    assert calls == ["first.example", "second.example", "second.example"]
+    other = settings.model_copy(update={"binance_market_url": "https://other.example"})
+    await CoinGeckoClient(other)._get_binance("/api/v3/klines", {})
+    assert calls[-1] == "other.example"
+    cache.clear()
+
+
+@pytest.mark.anyio
+async def test_slow_binance_host_leaves_time_for_fallback_and_rate_limits_stop_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings(
+        binance_market_url="https://first.example",
+        binance_market_fallback_urls="https://last.example",
+        request_timeout_seconds=0.3,
+    ))
+    calls: list[str] = []
+
+    async def response(request: httpx.Request):
+        calls.append(request.url.host)
+        if len(calls) == 1:
+            await asyncio.Event().wait()
+        status = 200 if len(calls) == 2 else 429
+        return httpx.Response(status, json=[[1]])
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(response), **kw))
+    _, host = await asyncio.wait_for(client._get_binance("/api/v3/klines", {}), timeout=1)
+    assert host == "https://last.example"
+    with pytest.raises(MarketDataError):
+        await client._get_binance("/api/v3/klines", {})
+    assert calls == ["first.example", "last.example", "last.example"]
+    cache.clear()
+
+
+@pytest.mark.anyio
+async def test_parallel_markets_share_inflight_reads_and_partial_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.clear()
+    settings = Settings(request_timeout_seconds=0.2)
+    gold_started = asyncio.Event()
+    btc = MarketCoin(id="bitcoin", symbol="BTC", name="Bitcoin", current_price=80_000)
+    xau = MarketCoin(id="gold", symbol="XAU", name="Gold Spot", current_price=3_000)
+    calls = []
+
+    async def crypto(self):
+        calls.append("crypto")
+        await gold_started.wait()
+        return [btc]
+
+    async def gold(self):
+        calls.append("gold")
+        gold_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(CoinGeckoClient, "_get_crypto_markets", crypto)
+    monkeypatch.setattr(CoinGeckoClient, "_get_gold_market", gold)
+    requests = [CoinGeckoClient(settings).get_markets() for _ in range(8)]
+    assert await asyncio.wait_for(asyncio.gather(*requests), timeout=1) == [[btc]] * 8
+    assert sorted(calls) == ["crypto", "gold"]
+
+    async def failed(self):
+        raise MarketDataError("unavailable")
+
+    async def gold_only(self):
+        return xau
+
+    monkeypatch.setattr(CoinGeckoClient, "_get_crypto_markets", failed)
+    monkeypatch.setattr(CoinGeckoClient, "_get_gold_market", gold_only)
+    with pytest.raises(MarketDataError):
+        await CoinGeckoClient(settings).get_markets()
+
+
+@pytest.mark.anyio
+async def test_candle_fetch_survives_one_cancelled_reader_and_separates_other_configs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache.clear()
+    settings = Settings()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fetch(self, path, params):
+        calls.append(params["interval"])
+        started.set()
+        await release.wait()
+        return [[1_700_000_000_000, 100, 105, 98, 103, 42],
+                [1_700_000_060_000, 103, 106, 101, 104, 51]], "test"
+
+    monkeypatch.setattr(CoinGeckoClient, "_get_binance", fetch)
+    first = asyncio.create_task(CoinGeckoClient(settings).get_candles("bitcoin", "1m", 2))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    other = asyncio.create_task(CoinGeckoClient(settings).get_candles("bitcoin", "1m", 2))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert (await other).candles[-1].close == 104
+    assert calls == ["1m"]
+    custom = settings.model_copy(update={"binance_market_url": "https://alternative.example"})
+    await CoinGeckoClient(custom).get_candles("bitcoin", "1m", 2)
+    await CoinGeckoClient(settings).get_candles("bitcoin", "5m", 2)
+    assert calls == ["1m", "1m", "5m"]
     cache.clear()

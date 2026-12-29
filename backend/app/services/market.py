@@ -7,7 +7,7 @@ import httpx
 
 from app.config import Settings
 from app.models import CandlePoint, CandleSeries, HistoryPoint, MarketCoin
-from app.services.cache import cache
+from app.services.cache import cache, shared_read
 
 
 SUPPORTED_COINS: dict[str, str] = {
@@ -65,6 +65,17 @@ def _daily_change(value: Any) -> float | None:
 class CoinGeckoClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        # Runtime-local namespace, keeping provider keys out of plain-text cache names.
+        self._namespace = hash((
+            settings.coingecko_base_url, settings.coingecko_demo_api_key,
+            tuple(self._binance_base_urls()), settings.gold_api_url,
+            settings.massive_api_url, settings.massive_api_key, settings.massive_data_delay_days,
+            settings.request_timeout_seconds, settings.market_cache_seconds, settings.gold_cache_seconds,
+            settings.candle_cache_seconds, settings.gold_candle_cache_seconds, settings.history_cache_seconds,
+        ))
+
+    def _key(self, name: str) -> str:
+        return f"public:{self._namespace}:{name}"
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "User-Agent": "ChainScope/0.1"}
@@ -81,18 +92,42 @@ class CoinGeckoClient:
 
     async def _get_binance(self, path: str, params: dict[str, Any]) -> tuple[Any, str]:
         last_error: Exception | None = None
-        for base_url in self._binance_base_urls():
-            try:
-                async with httpx.AsyncClient(
-                    base_url=base_url,
-                    timeout=self.settings.request_timeout_seconds,
-                    headers={"Accept": "application/json", "User-Agent": "ChainScope/0.6"},
-                ) as client:
-                    response = await client.get(path, params=params)
-                    response.raise_for_status()
-                    return response.json(), base_url
-            except (httpx.HTTPError, ValueError) as exc:
-                last_error = exc
+        urls = self._binance_base_urls()
+        preference = self._key("binance:preferred")
+        preferred = cache.get(preference)
+        if preferred in urls:
+            urls.remove(preferred)
+            urls.insert(0, preferred)
+
+        # Reserve two shares for the last fallback and the last known working host.
+        # Fast failures leave the remaining budget available to subsequent hosts.
+        weights = [2 if url == preferred or i == len(urls) - 1 else 1 for i, url in enumerate(urls)]
+        loop = asyncio.get_running_loop()
+        budget = min(9.0, self.settings.request_timeout_seconds)
+        deadline = loop.time() + budget
+        async with httpx.AsyncClient(
+            timeout=budget,
+            headers={"Accept": "application/json", "User-Agent": "ChainScope/0.6"},
+        ) as client:
+            for index, base_url in enumerate(urls):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                timeout = remaining * weights[index] / sum(weights[index:])
+                try:
+                    async with asyncio.timeout(timeout):
+                        response = await client.get(f"{base_url}/{path.lstrip('/')}", params=params)
+                        response.raise_for_status()
+                        payload = response.json()
+                        if not isinstance(payload, list):
+                            raise ValueError("Invalid market response")
+                    if payload and base_url != preferred:
+                        cache.set(preference, base_url, 120)
+                    return payload, base_url
+                except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                    last_error = exc
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {418, 429}:
+                        break
         raise MarketDataError("Binance market endpoints are temporarily unavailable") from last_error
 
     async def _get_massive(self, path: str, params: dict[str, Any]) -> Any:
@@ -136,17 +171,34 @@ class CoinGeckoClient:
                     return response.json()
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                    break
                 if attempt < 2:
                     await asyncio.sleep(0.35 * (2**attempt))
         raise MarketDataError("Market data provider is temporarily unavailable") from last_error
 
     async def get_markets(self) -> list[MarketCoin]:
-        crypto_markets = await self._get_crypto_markets()
-        gold_market = await self._get_gold_market()
+        return await shared_read(self._key("markets:usd"), self._load_markets)
+
+    async def _load_markets(self) -> list[MarketCoin]:
+        crypto_markets, gold_market = await asyncio.gather(
+            self._get_crypto_markets(),
+            asyncio.wait_for(self._get_gold_market(), timeout=min(2.5, self.settings.request_timeout_seconds)),
+            return_exceptions=True,
+        )
+        if isinstance(gold_market, (TimeoutError, MarketDataError)):
+            gold_market = None
+        if isinstance(gold_market, BaseException):
+            raise gold_market
+        # Do not replace the crypto watchlist with a gold-only snapshot on failure.
+        if isinstance(crypto_markets, TimeoutError):
+            raise MarketDataError("Market snapshot timed out") from crypto_markets
+        if isinstance(crypto_markets, BaseException):
+            raise crypto_markets
         return [*crypto_markets, *([gold_market] if gold_market is not None else [])]
 
     async def _get_crypto_markets(self) -> list[MarketCoin]:
-        cache_key = "markets:usd:crypto"
+        cache_key = self._key("markets:usd:crypto")
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
@@ -157,13 +209,13 @@ class CoinGeckoClient:
             try:
                 markets = await self._get_binance_markets()
             except (TimeoutError, MarketDataError):
-                last_good = cache.get("markets:usd:last-good")
+                last_good = cache.get(self._key("markets:usd:last-good"))
                 if last_good is None:
                     raise
                 # Never extend the lifetime of an emergency snapshot or mutate cached objects.
                 return [market.model_copy(update={"is_stale": True}) for market in last_good]
         cache.set(cache_key, markets, self.settings.market_cache_seconds)
-        cache.set("markets:usd:last-good", markets, 3_600)
+        cache.set(self._key("markets:usd:last-good"), markets, 3_600)
         return markets
 
     async def _get_coingecko_markets(self) -> list[MarketCoin]:
@@ -178,7 +230,7 @@ class CoinGeckoClient:
                     "price_change_percentage": "24h,7d",
                 },
             ),
-            timeout=min(8.0, self.settings.request_timeout_seconds),
+            timeout=min(3.0, self.settings.request_timeout_seconds),
         )
         if not isinstance(payload, list):
             raise MarketDataError("Unexpected CoinGecko market response")
@@ -248,7 +300,7 @@ class CoinGeckoClient:
         return markets
 
     async def _get_gold_market(self) -> MarketCoin | None:
-        cache_key = "markets:usd:gold"
+        cache_key = self._key("markets:usd:gold")
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
@@ -272,7 +324,7 @@ class CoinGeckoClient:
             )
             cache.set(cache_key, market, self.settings.gold_cache_seconds)
             return market
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError):
             # Gold is an additional feed; crypto quotes should stay available if it is down.
             return None
 
@@ -280,11 +332,14 @@ class CoinGeckoClient:
         if coin_id not in SUPPORTED_COINS:
             raise ValueError(f"Unsupported coin: {coin_id}")
 
-        cache_key = f"history:{coin_id}:{days}"
+        cache_key = self._key(f"history:{coin_id}:{days}")
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
+        return await shared_read(cache_key, lambda: self._load_history(coin_id, days, cache_key))
+
+    async def _load_history(self, coin_id: str, days: int, cache_key: str) -> list[HistoryPoint]:
         # CoinGecko's anonymous historical endpoint is intentionally limited on
         # longer ranges. Binance daily candles are paginated below, so multi-year
         # backtests do not silently collapse to a one-year sample.
@@ -292,9 +347,12 @@ class CoinGeckoClient:
             return await self._get_binance_history(coin_id, days)
 
         try:
-            payload = await self._get(
-                f"/coins/{coin_id}/market_chart",
-                {"vs_currency": "usd", "days": days, "interval": "daily"},
+            payload = await asyncio.wait_for(
+                self._get(
+                    f"/coins/{coin_id}/market_chart",
+                    {"vs_currency": "usd", "days": days, "interval": "daily"},
+                ),
+                timeout=min(3.0, self.settings.request_timeout_seconds),
             )
             prices = payload.get("prices", []) if isinstance(payload, dict) else []
             volumes = payload.get("total_volumes", []) if isinstance(payload, dict) else []
@@ -308,7 +366,7 @@ class CoinGeckoClient:
                 for item in prices
                 if isinstance(item, list) and len(item) >= 2
             ]
-        except (MarketDataError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        except (TimeoutError, MarketDataError, IndexError, KeyError, TypeError, ValueError, OverflowError):
             return await self._get_binance_history(coin_id, days)
         if len(history) < 2:
             return await self._get_binance_history(coin_id, days)
@@ -365,7 +423,7 @@ class CoinGeckoClient:
         if len(history) < 2:
             raise MarketDataError("Fallback history provider returned incomplete data")
 
-        cache.set(f"history:{coin_id}:{days}", history, self.settings.history_cache_seconds)
+        cache.set(self._key(f"history:{coin_id}:{days}"), history, self.settings.history_cache_seconds)
         return history
 
     async def get_candles(
@@ -383,11 +441,18 @@ class CoinGeckoClient:
             raise ValueError(f"Unsupported candle source: {source}")
 
         resolved_source = source if asset_id == "gold" else "auto"
-        cache_key = f"candles:{asset_id}:{interval}:{limit}:{resolved_source}"
+        cache_key = self._key(f"candles:{asset_id}:{interval}:{limit}:{resolved_source}")
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
+        return await shared_read(
+            cache_key, lambda: self._load_candles(asset_id, interval, limit, resolved_source, cache_key)
+        )
+
+    async def _load_candles(
+        self, asset_id: str, interval: str, limit: int, source: str, cache_key: str,
+    ) -> CandleSeries:
         massive_failure_reason: str | None = None
         if asset_id == "gold" and source != "proxy" and self.settings.massive_api_key:
             try:

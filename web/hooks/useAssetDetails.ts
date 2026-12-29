@@ -82,7 +82,7 @@ function useAssetResource<T>(
   };
 }
 
-export function useAssetDetails(assetId: string) {
+export function useAssetDetails(assetId: string | null) {
   const risk = useAssetResource(assetId === "gold" ? null : assetId, loadRisk, RISK_REFRESH_MS);
   const news = useAssetResource(assetId, loadNews);
   return { risk, news };
