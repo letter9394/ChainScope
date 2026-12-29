@@ -42,6 +42,20 @@ def test_scheduler_runtime_records_successful_cycle() -> None:
     assert snapshot["last_triggered_events"] == 2
 
 
+def test_scheduler_runtime_exposes_skipped_rules_and_recovers() -> None:
+    runtime = SchedulerRuntime()
+    runtime.start_cycle()
+    runtime.complete_cycle(evaluated_users=1, triggered_events=1, failed_users=0, skipped_rules=2)
+    partial = runtime.snapshot(enabled=True, interval_seconds=60)
+    assert partial["status"] == "degraded"
+    assert partial["last_skipped_rules"] == 2
+    assert partial["last_triggered_events"] == 1
+    runtime.start_cycle()
+    runtime.complete_cycle(evaluated_users=1, triggered_events=0, failed_users=0)
+    recovered = runtime.snapshot(enabled=True, interval_seconds=60)
+    assert recovered["status"] == "ok" and recovered["last_skipped_rules"] == 0
+
+
 def test_scheduler_runtime_reports_failures_without_error_text() -> None:
     runtime = SchedulerRuntime()
     runtime.start_cycle()

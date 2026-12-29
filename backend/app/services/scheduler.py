@@ -25,6 +25,7 @@ async def run_alert_scheduler(database: Database, settings: Settings) -> None:
         evaluated_users = 0
         triggered_events = 0
         failed_users = 0
+        skipped_rules = 0
         try:
             user_ids = AlertRepository.user_ids_with_enabled_rules(database)
             for user_id in user_ids:
@@ -32,8 +33,10 @@ async def run_alert_scheduler(database: Database, settings: Settings) -> None:
                     result = await evaluate_alert_rules(
                         AlertRepository(database, user_id), client, settings
                     )
+                    skipped_rules += result.skipped_rules
                     await notifier.deliver(user_id, result.triggered_events)
-                    evaluated_users += 1
+                    if result.evaluated_rules:
+                        evaluated_users += 1
                     triggered_events += len(result.triggered_events)
                 except Exception as exc:
                     failed_users += 1
@@ -45,6 +48,7 @@ async def run_alert_scheduler(database: Database, settings: Settings) -> None:
                 evaluated_users=evaluated_users,
                 triggered_events=triggered_events,
                 failed_users=failed_users,
+                skipped_rules=skipped_rules,
             )
             logger.info(
                 "alert_scheduler_cycle_completed",
@@ -52,6 +56,7 @@ async def run_alert_scheduler(database: Database, settings: Settings) -> None:
                     "evaluated_users": evaluated_users,
                     "triggered_events": triggered_events,
                     "failed_users": failed_users,
+                    "skipped_rules": skipped_rules,
                 },
             )
         except Exception as exc:

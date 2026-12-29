@@ -1,4 +1,5 @@
 import asyncio
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -48,6 +49,17 @@ FALLBACK_COIN_METADATA: dict[str, tuple[str, str]] = {
 
 class MarketDataError(RuntimeError):
     """Raised when the upstream market provider is unavailable or invalid."""
+
+
+def _daily_change(value: Any) -> float | None:
+    """Missing or malformed changes must not masquerade as a flat market."""
+    if isinstance(value, bool):
+        return None
+    try:
+        change = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return change if math.isfinite(change) and change >= -100 else None
 
 
 class CoinGeckoClient:
@@ -140,25 +152,36 @@ class CoinGeckoClient:
             return cached
 
         try:
-            payload = await asyncio.wait_for(
-                self._get(
-                    "/coins/markets",
-                    {
-                        "vs_currency": "usd",
-                        "ids": ",".join(SUPPORTED_COINS),
-                        "order": "market_cap_desc",
-                        "sparkline": "true",
-                        "price_change_percentage": "24h,7d",
-                    },
-                ),
-                timeout=min(8.0, self.settings.request_timeout_seconds),
-            )
-        except (TimeoutError, MarketDataError):
-            last_good = cache.get("markets:usd:last-good")
-            return last_good if last_good is not None else await self._get_binance_markets()
+            markets = await self._get_coingecko_markets()
+        except (TimeoutError, MarketDataError, KeyError, TypeError, ValueError, OverflowError):
+            try:
+                markets = await self._get_binance_markets()
+            except (TimeoutError, MarketDataError):
+                last_good = cache.get("markets:usd:last-good")
+                if last_good is None:
+                    raise
+                # Never extend the lifetime of an emergency snapshot or mutate cached objects.
+                return [market.model_copy(update={"is_stale": True}) for market in last_good]
+        cache.set(cache_key, markets, self.settings.market_cache_seconds)
+        cache.set("markets:usd:last-good", markets, 3_600)
+        return markets
 
+    async def _get_coingecko_markets(self) -> list[MarketCoin]:
+        payload = await asyncio.wait_for(
+            self._get(
+                "/coins/markets",
+                {
+                    "vs_currency": "usd",
+                    "ids": ",".join(SUPPORTED_COINS),
+                    "order": "market_cap_desc",
+                    "sparkline": "true",
+                    "price_change_percentage": "24h,7d",
+                },
+            ),
+            timeout=min(8.0, self.settings.request_timeout_seconds),
+        )
         if not isinstance(payload, list):
-            return await self._get_binance_markets()
+            raise MarketDataError("Unexpected CoinGecko market response")
 
         markets = [
             MarketCoin(
@@ -169,18 +192,17 @@ class CoinGeckoClient:
                 current_price=float(item["current_price"]),
                 market_cap=item.get("market_cap"),
                 total_volume=item.get("total_volume"),
-                price_change_percentage_24h=item.get("price_change_percentage_24h"),
+                price_change_percentage_24h=_daily_change(item.get("price_change_percentage_24h")),
                 price_change_percentage_7d=item.get("price_change_percentage_7d_in_currency"),
                 last_updated=item.get("last_updated"),
-                sparkline=(item.get("sparkline_in_7d") or {}).get("price", []),
+                sparkline=item["sparkline_in_7d"].get("price", [])
+                if isinstance(item.get("sparkline_in_7d"), dict) else [],
             )
             for item in payload
-            if item.get("id") in SUPPORTED_COINS and item.get("current_price") is not None
+            if isinstance(item, dict) and item.get("id") in SUPPORTED_COINS and item.get("current_price") is not None
         ]
-        if len(markets) != len(SUPPORTED_COINS):
-            return await self._get_binance_markets()
-        cache.set(cache_key, markets, self.settings.market_cache_seconds)
-        cache.set("markets:usd:last-good", markets, 3_600)
+        if len(markets) != len(SUPPORTED_COINS) or {market.id for market in markets} != SUPPORTED_COINS.keys():
+            raise MarketDataError("Incomplete CoinGecko market response")
         return markets
 
     async def _get_binance_markets(self) -> list[MarketCoin]:
@@ -198,6 +220,8 @@ class CoinGeckoClient:
         try:
             markets: list[MarketCoin] = []
             for item in payload:
+                if not isinstance(item, dict):
+                    continue
                 coin_id = BINANCE_SYMBOLS.get(str(item.get("symbol")))
                 if coin_id is None:
                     continue
@@ -209,20 +233,18 @@ class CoinGeckoClient:
                         name=name,
                         image=image,
                         current_price=float(item["lastPrice"]),
-                        total_volume=float(item.get("quoteVolume") or 0),
-                        price_change_percentage_24h=float(item.get("priceChangePercent") or 0),
+                        total_volume=item.get("quoteVolume"),
+                        price_change_percentage_24h=_daily_change(item.get("priceChangePercent")),
                         last_updated=datetime_from_milliseconds(item.get("closeTime")),
                     )
                 )
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
             raise MarketDataError("Fallback market provider returned invalid data") from exc
-        if len(markets) != len(SUPPORTED_COINS):
+        if len(markets) != len(SUPPORTED_COINS) or {market.id for market in markets} != SUPPORTED_COINS.keys():
             raise MarketDataError("Fallback market provider returned incomplete data")
 
         order = {coin_id: index for index, coin_id in enumerate(SUPPORTED_COINS)}
         markets.sort(key=lambda market: order[market.id])
-        cache.set("markets:usd:crypto", markets, self.settings.market_cache_seconds)
-        cache.set("markets:usd:last-good", markets, 3_600)
         return markets
 
     async def _get_gold_market(self) -> MarketCoin | None:
@@ -274,21 +296,20 @@ class CoinGeckoClient:
                 f"/coins/{coin_id}/market_chart",
                 {"vs_currency": "usd", "days": days, "interval": "daily"},
             )
-        except MarketDataError:
+            prices = payload.get("prices", []) if isinstance(payload, dict) else []
+            volumes = payload.get("total_volumes", []) if isinstance(payload, dict) else []
+            volume_by_timestamp = {int(item[0]): float(item[1]) for item in volumes}
+            history = [
+                HistoryPoint(
+                    timestamp=int(item[0]),
+                    price=float(item[1]),
+                    volume=volume_by_timestamp.get(int(item[0])),
+                )
+                for item in prices
+                if isinstance(item, list) and len(item) >= 2
+            ]
+        except (MarketDataError, IndexError, KeyError, TypeError, ValueError, OverflowError):
             return await self._get_binance_history(coin_id, days)
-        prices = payload.get("prices", []) if isinstance(payload, dict) else []
-        volumes = payload.get("total_volumes", []) if isinstance(payload, dict) else []
-        volume_by_timestamp = {int(item[0]): float(item[1]) for item in volumes}
-
-        history = [
-            HistoryPoint(
-                timestamp=int(item[0]),
-                price=float(item[1]),
-                volume=volume_by_timestamp.get(int(item[0])),
-            )
-            for item in prices
-            if isinstance(item, list) and len(item) >= 2
-        ]
         if len(history) < 2:
             return await self._get_binance_history(coin_id, days)
 
@@ -322,7 +343,7 @@ class CoinGeckoClient:
                 remaining -= len(batch)
                 if len(batch) < batch_size:
                     break
-        except (MarketDataError, TypeError, ValueError) as exc:
+        except (MarketDataError, TypeError, ValueError, OverflowError) as exc:
             raise MarketDataError("Historical market data providers are temporarily unavailable") from exc
 
         try:
@@ -339,7 +360,7 @@ class CoinGeckoClient:
                 history_by_timestamp[timestamp]
                 for timestamp in sorted(history_by_timestamp)
             ][-days:]
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise MarketDataError("Fallback history provider returned invalid data") from exc
         if len(history) < 2:
             raise MarketDataError("Fallback history provider returned incomplete data")
@@ -378,7 +399,7 @@ class CoinGeckoClient:
                 massive_failure_reason = str(exc)
                 last_exact = cache.get(f"{cache_key}:massive-last-good")
                 if last_exact is not None:
-                    return last_exact
+                    return last_exact.model_copy(update={"is_stale": True})
 
         symbol = CANDLE_BINANCE_SYMBOLS[asset_id]
         try:
@@ -392,7 +413,7 @@ class CoinGeckoClient:
         except (MarketDataError, TypeError, ValueError) as exc:
             last_good = cache.get(f"{cache_key}:last-good")
             if last_good is not None:
-                return last_good
+                return last_good.model_copy(update={"is_stale": True})
             raise MarketDataError("Binance candle data is temporarily unavailable") from exc
 
         is_proxy = asset_id == "gold"

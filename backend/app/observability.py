@@ -82,6 +82,7 @@ class SchedulerRuntime:
             self.last_evaluated_users = 0
             self.last_triggered_events = 0
             self.last_failed_users = 0
+            self.last_skipped_rules = 0
             self._last_cycle_status: str | None = None
             self._cycle_started_monotonic: float | None = None
 
@@ -97,6 +98,7 @@ class SchedulerRuntime:
         evaluated_users: int,
         triggered_events: int,
         failed_users: int,
+        skipped_rules: int = 0,
     ) -> None:
         with self._lock:
             self.running = False
@@ -105,14 +107,15 @@ class SchedulerRuntime:
             self.last_evaluated_users = evaluated_users
             self.last_triggered_events = triggered_events
             self.last_failed_users = failed_users
-            if failed_users == 0:
+            self.last_skipped_rules = skipped_rules
+            if not failed_users and not skipped_rules:
                 self._last_cycle_status = "ok"
                 self.last_error_at = None
                 self.last_error_type = None
             else:
                 self._last_cycle_status = "degraded"
                 self.last_error_at = utc_iso()
-                self.last_error_type = "UserEvaluationError"
+                self.last_error_type = "UserEvaluationError" if failed_users else "MissingRuleReadings"
 
     def fail_cycle(self, error: BaseException) -> None:
         with self._lock:
@@ -146,6 +149,7 @@ class SchedulerRuntime:
                 "last_evaluated_users": self.last_evaluated_users,
                 "last_triggered_events": self.last_triggered_events,
                 "last_failed_users": self.last_failed_users,
+                "last_skipped_rules": self.last_skipped_rules,
             }
 
     def _duration_ms(self) -> float | None:

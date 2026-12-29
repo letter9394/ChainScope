@@ -6,11 +6,14 @@ import { translateNews } from "@/lib/api";
 import type { NewsResponse, NewsTranslation } from "@/lib/types";
 
 interface NewsPanelProps {
+  symbol: string;
   news: NewsResponse | null;
   loading: boolean;
+  failed: boolean;
+  onRetry: () => void;
 }
 
-export function NewsPanel({ news, loading }: NewsPanelProps) {
+export function NewsPanel({ symbol, news, loading, failed, onRetry }: NewsPanelProps) {
   const [translations, setTranslations] = useState<Record<string, NewsTranslation>>({});
   const [visibleTranslations, setVisibleTranslations] = useState<Record<string, boolean>>({});
   const [translatingId, setTranslatingId] = useState<string | null>(null);
@@ -44,10 +47,10 @@ export function NewsPanel({ news, loading }: NewsPanelProps) {
   };
 
   return (
-    <section className="news-section">
+    <section className="news-section" id="news">
       <div className="news-heading">
         <div>
-          <p className="kicker">MARKET NARRATIVE · 中英双语</p>
+          <p className="kicker">{symbol} · 中英双语</p>
           <h2>市场新闻与情绪</h2>
         </div>
         {news ? (
@@ -58,6 +61,11 @@ export function NewsPanel({ news, loading }: NewsPanelProps) {
       </div>
       {loading ? (
         <div className="news-loading">正在整理最新市场新闻…</div>
+      ) : failed ? (
+        <div className="feed-warning" role="status">
+          <span>新闻暂时无法加载。</span>
+          <button type="button" onClick={onRetry}>重试新闻</button>
+        </div>
       ) : news?.articles.length ? (
         <>
           <div className="news-grid">

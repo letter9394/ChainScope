@@ -150,7 +150,7 @@ export function AccountPanel({
             ? "输入注册邮箱，我们会发送一封 30 分钟内有效的重置邮件。"
             : mode === "reset"
               ? "设置新密码后会自动登录，原有自选和预警数据都会保留。"
-              : "自选、预警规则和事件会按账号隔离，并保存到 PostgreSQL。公开行情和新闻无需登录。"}</p>
+              : "登录后可保存自选、预警规则和事件记录。无需登录即可查看行情和新闻。"}</p>
         </div>
         <form className="auth-form" onSubmit={(event) => { event.preventDefault(); void submitAccount(); }}>
           {mode === "login" || mode === "register" ? (
@@ -188,10 +188,10 @@ export function AccountPanel({
         <div className={`email-verification-status ${user.email_verified ? "verified" : "pending"}`}>
           {user.email_verified ? "✓ 邮箱已验证" : "! 邮箱等待验证"}
         </div>
-        <p>站内预警已启用；服务器在线时会每 {settings?.schedule_seconds ?? 60} 秒在后台检查，不需要一直打开网页。</p>
-        {!user.email_verified ? (
+        <p>站内预警已启用，服务器在线时会每 {settings?.schedule_seconds ?? 60} 秒在后台检查，不需要一直打开网页。</p>
+        {!user.email_verified && settings?.email_available ? (
           <>
-            <p>请打开验证邮件完成确认；验证前不能开启邮件通知。</p>
+            <p>请查收验证邮件，确认邮箱后即可开启邮件通知。</p>
             <button className="secondary-button" type="button" onClick={() => void resendVerification()} disabled={busy}>
               {busy ? "发送中…" : "重新发送验证邮件"}
             </button>
@@ -200,7 +200,7 @@ export function AccountPanel({
         <button className="secondary-button" type="button" onClick={() => void exportData()} disabled={busy || exportBusy}>
           {exportBusy ? "正在准备下载…" : "下载我的数据"}
         </button>
-        <p>包含自选、预警规则与历史、通知设置和投递记录；不含密码或密钥。请保存到安全位置。此文件不是数据库备份。</p>
+        <p>包含自选、预警规则与历史、通知设置和投递记录，不含密码或密钥。请妥善保存。</p>
         <button className="secondary-button" type="button" onClick={() => void onLogout()} disabled={busy}>退出登录</button>
         {accountMessage ? <p className="email-test-result" role="status">{accountMessage}</p> : null}
       </div>
@@ -211,11 +211,11 @@ export function AccountPanel({
         <div><strong>通知通道</strong><span>站内通知始终开启</span></div>
         <label className={!settings?.email_available || !user.email_verified ? "unavailable" : ""}>
           <input type="checkbox" checked={emailEnabled} disabled={!settings?.email_available || !user.email_verified} onChange={(event) => setEmailEnabled(event.target.checked)} /> 邮件通知
-          <small>{!user.email_verified ? "完成邮箱验证后可开启" : settings?.email_available ? `通过${settings.email_provider}发送到当前登录邮箱` : "等待部署者完成 SMTP 配置"}</small>
+          <small>{!settings?.email_available ? "当前环境未配置邮件服务" : !user.email_verified ? "完成邮箱验证后可开启" : `通过${settings.email_provider}发送到当前登录邮箱`}</small>
         </label>
         <label className={!settings?.email_available || !user.email_verified ? "unavailable" : ""}>
           <input type="checkbox" checked={driftEmailEnabled} disabled={!settings?.email_available || !user.email_verified} onChange={(event) => setDriftEmailEnabled(event.target.checked)} /> 模型漂移邮件
-          <small>模型状态进入性能衰减时发送；默认同一资产 24 小时内最多一封。</small>
+          <small>模型状态进入性能衰减时发送，同一资产默认 24 小时内最多一封。</small>
         </label>
         {settings?.email_sender ? <p className="email-provider-note">发件地址：{settings.email_sender}</p> : null}
         <button className="primary-button" type="submit" disabled={busy || !settings}>{busy ? "保存中…" : "保存通知设置"}</button>

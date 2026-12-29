@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -17,8 +17,8 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 
-import { getCandles } from "@/lib/api";
-import type { CandleInterval, CandlePoint, CandleSeries as CandleSeriesResponse } from "@/lib/types";
+import { useCandleSeries } from "@/hooks/useCandleSeries";
+import type { CandleInterval, CandlePoint } from "@/lib/types";
 
 const intervals: Array<{ value: CandleInterval; label: string }> = [
   { value: "1m", label: "1分" }, { value: "5m", label: "5分" },
@@ -28,7 +28,6 @@ const intervals: Array<{ value: CandleInterval; label: string }> = [
 ];
 
 type SubIndicator = "MACD" | "RSI" | null;
-type IncrementalStatus = "connecting" | "live" | "retrying";
 type GoldSource = "proxy" | "exact";
 type LineApi = ISeriesApi<"Line">;
 type HistogramApi = ISeriesApi<"Histogram">;
@@ -71,6 +70,7 @@ export interface LatestChartQuote {
   price: number;
   displaySymbol: string;
   isProxy: boolean;
+  stale: boolean;
 }
 
 interface CandlestickChartProps {
@@ -173,20 +173,21 @@ function rsiData(candles: CandlePoint[], period = 14): LineData<UTCTimestamp>[] 
 
 export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: CandlestickChartProps) {
   const [interval, setIntervalValue] = useState<CandleInterval>("15m");
-  const [series, setSeries] = useState<CandleSeriesResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [showMA, setShowMA] = useState(true);
   const [showBoll, setShowBoll] = useState(false);
   const [showVolume, setShowVolume] = useState(true);
   const [subIndicator, setSubIndicator] = useState<SubIndicator>("MACD");
   const [parameters, setParameters] = useState<IndicatorParameters>(defaultIndicatorParameters);
   const [showParameters, setShowParameters] = useState(false);
-  const [inspectedCandle, setInspectedCandle] = useState<CandlePoint | null>(null);
-  const [incrementalStatus, setIncrementalStatus] = useState<IncrementalStatus>("connecting");
+  const [inspectedTime, setInspectedTime] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [canFullscreen, setCanFullscreen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [goldSource, setGoldSource] = useState<GoldSource>("proxy");
+  const { series, status: incrementalStatus, error, key: viewKey } = useCandleSeries(
+    assetId, interval, assetId === "gold" ? goldSource : undefined, reloadNonce,
+  );
+  const loading = incrementalStatus === "connecting";
   const shellRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -195,104 +196,14 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
   const indicatorRefs = useRef<IndicatorSeriesRefs>(emptyIndicatorRefs());
   const fittedKeyRef = useRef("");
   const renderedKeyRef = useRef("");
-  const renderedFirstTimeRef = useRef(0);
-  const renderedLastTimeRef = useRef(0);
-  const renderedCountRef = useRef(0);
-  const candleLookupRef = useRef<Map<number, CandlePoint>>(new Map());
-  const requestGenerationRef = useRef(0);
-  const incrementalInFlightRef = useRef<number | null>(null);
-
-  const loadInitial = useCallback(async (generation: number, signal?: AbortSignal) => {
-    try {
-      const source = assetId === "gold" ? goldSource : undefined;
-      const result = await getCandles(assetId, interval, 300, signal, source);
-      if (signal?.aborted || requestGenerationRef.current !== generation) return null;
-      if (result.asset_id !== assetId || result.interval !== interval || result.candles.length < 2) {
-        throw new Error("K线数据不完整，请重试");
-      }
-      setSeries(result);
-      setError(null);
-      setIncrementalStatus("live");
-      return result;
-    } catch (reason) {
-      if (!signal?.aborted && requestGenerationRef.current === generation) {
-        setError(reason instanceof Error ? reason.message : "K线数据加载失败");
-        setIncrementalStatus("retrying");
-      }
-      return null;
-    } finally {
-      if (!signal?.aborted && requestGenerationRef.current === generation) {
-        setLoading(false);
-      }
-    }
-  }, [assetId, goldSource, interval]);
-
-  const loadIncremental = useCallback(async (generation: number) => {
-    if (requestGenerationRef.current !== generation) return;
-    if (incrementalInFlightRef.current === generation) return;
-    incrementalInFlightRef.current = generation;
-    try {
-      const source = assetId === "gold" ? goldSource : undefined;
-      const result = await getCandles(assetId, interval, 2, undefined, source);
-      if (requestGenerationRef.current !== generation) return;
-      setSeries((current) => {
-        // An incremental response is never a valid replacement for the complete
-        // series. This also prevents a late response from an old timeframe from
-        // collapsing the next chart to only two candles.
-        if (requestGenerationRef.current !== generation) return current;
-        if (!current || current.asset_id !== assetId || current.interval !== interval) return current;
-        if (result.asset_id !== assetId || result.interval !== interval) return current;
-        if (current.symbol !== result.symbol || current.provider !== result.provider) return current;
-        const byTime = new Map(current.candles.map((candle) => [candle.time, candle]));
-        result.candles.forEach((candle) => byTime.set(candle.time, candle));
-        const candles = [...byTime.values()].sort((left, right) => left.time - right.time).slice(-300);
-        return { ...current, ...result, candles };
-      });
-      if (requestGenerationRef.current === generation) setIncrementalStatus("live");
-    } catch {
-      // Keep the last good chart visible while the incremental updater reconnects.
-      if (requestGenerationRef.current === generation) setIncrementalStatus("retrying");
-    } finally {
-      if (incrementalInFlightRef.current === generation) {
-        incrementalInFlightRef.current = null;
-      }
-    }
-  }, [assetId, goldSource, interval]);
+  const renderedCandlesRef = useRef<CandlePoint[]>([]);
 
   useEffect(() => {
-    const generation = requestGenerationRef.current + 1;
-    requestGenerationRef.current = generation;
-    incrementalInFlightRef.current = null;
-    const controller = new AbortController();
-    let timer: number | undefined;
-    setLoading(true);
-    setError(null);
-    setSeries(null);
-    setInspectedCandle(null);
-    setIncrementalStatus("connecting");
-    renderedKeyRef.current = "";
-    renderedFirstTimeRef.current = 0;
-    renderedLastTimeRef.current = 0;
-    renderedCountRef.current = 0;
-    void loadInitial(generation, controller.signal).then((loadedSeries) => {
-      if (loadedSeries && !controller.signal.aborted && requestGenerationRef.current === generation) {
-        const refreshMilliseconds = assetId === "gold" && !loadedSeries.is_proxy
-          ? 5 * 60_000
-          : 2_000;
-        timer = window.setInterval(() => void loadIncremental(generation), refreshMilliseconds);
-      }
-    });
-    return () => {
-      controller.abort();
-      if (timer !== undefined) window.clearInterval(timer);
-    };
-  }, [assetId, loadIncremental, loadInitial, reloadNonce]);
+    setInspectedTime(null);
+  }, [viewKey, subIndicator]);
 
   useEffect(() => {
-    candleLookupRef.current = new Map((series?.candles ?? []).map((candle) => [candle.time, candle]));
-  }, [series]);
-
-  useEffect(() => {
+    setCanFullscreen(Boolean(document.fullscreenEnabled && shellRef.current?.requestFullscreen));
     const onFullscreenChange = () => setIsFullscreen(document.fullscreenElement === shellRef.current);
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
@@ -380,11 +291,7 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
     indicatorRefs.current = indicators;
 
     const handleCrosshairMove = (param: MouseEventParams) => {
-      if (typeof param.time !== "number") {
-        setInspectedCandle(null);
-        return;
-      }
-      setInspectedCandle(candleLookupRef.current.get(param.time) ?? null);
+      setInspectedTime(typeof param.time === "number" ? param.time : null);
     };
     chart.subscribeCrosshairMove(handleCrosshairMove);
 
@@ -419,6 +326,9 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
     volume.applyOptions({ visible: showVolume });
 
     if (!series) {
+      renderedCandlesRef.current = [];
+      renderedKeyRef.current = "";
+      fittedKeyRef.current = "";
       candles.setData([]);
       volume.setData([]);
       indicators.ma5?.setData([]);
@@ -455,20 +365,23 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
     const rsi = rsiData(series.candles, parameters.rsiPeriod);
     const parameterKey = JSON.stringify(parameters);
     const renderKey = `${series.asset_id}:${series.interval}:${series.symbol}:${series.provider}:${subIndicator}:${parameterKey}`;
-    const previousFirstTime = renderedFirstTimeRef.current;
-    const previousLastTime = renderedLastTimeRef.current;
-    const previousCount = renderedCountRef.current;
-    const currentFirstTime = series.candles[0]?.time ?? 0;
-    const currentLastTime = series.candles.at(-1)?.time ?? 0;
-    const fullRender = (
-      renderedKeyRef.current !== renderKey
-      || previousLastTime === 0
-      || currentLastTime < previousLastTime
-      || currentFirstTime < previousFirstTime
-      || series.candles.length > previousCount + 2
-    );
+    const previous = renderedCandlesRef.current;
+    const previousLastTime = previous.at(-1)?.time ?? 0;
+    // update() can only replace the tail or append. A rolled window or a
+    // correction to a closed candle requires replacing every plotted series.
+    const fullRender = renderedKeyRef.current !== renderKey || !previous.length
+      || previous.some((bar, index) => {
+        const next = series.candles[index];
+        if (!next || bar.time !== next.time) return true;
+        return index < previous.length - 1 && (
+          bar.open !== next.open || bar.high !== next.high || bar.low !== next.low
+          || bar.close !== next.close || bar.volume !== next.volume
+        );
+      });
 
     if (fullRender) {
+      const scale = chart.timeScale();
+      const range = scale.getVisibleLogicalRange();
       candles.setData(candleData);
       volume.setData(volumeData);
       indicators.ma5?.setData(maFast);
@@ -482,6 +395,15 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       indicators.macdHistogram?.setData(macd.histogram);
       indicators.rsi?.setData(rsi);
       renderedKeyRef.current = renderKey;
+      if (range && previous.length) {
+        // Follow the latest bar only if it was visible. Otherwise keep the
+        // historical viewport anchored at the same time and zoom.
+        const first = previous.findIndex((bar) => bar.time === series.candles[0].time);
+        const shift = range.to < previous.length - 1 && first >= 0
+          ? -Math.min(first, Math.max(0, range.from))
+          : series.candles.length - previous.length;
+        scale.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
+      }
     } else {
       candleData.filter((point) => Number(point.time) >= previousLastTime).forEach((point) => candles.update(point));
       volumeData.filter((point) => Number(point.time) >= previousLastTime).forEach((point) => volume.update(point));
@@ -502,12 +424,10 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       updateHistogram(indicators.macdHistogram, macd.histogram);
       updateLine(indicators.rsi, rsi);
     }
-    renderedFirstTimeRef.current = currentFirstTime;
-    renderedLastTimeRef.current = currentLastTime;
-    renderedCountRef.current = series.candles.length;
+    renderedCandlesRef.current = series.candles;
     chart.timeScale().applyOptions({ timeVisible: !["1d", "1w"].includes(interval) });
 
-    const fittedKey = `${assetId}:${interval}:${series.symbol}:${series.provider}:${subIndicator}`;
+    const fittedKey = `${viewKey}:${subIndicator}`;
     if (fittedKeyRef.current !== fittedKey) {
       const visibleBars = containerRef.current && containerRef.current.clientWidth < 600 ? 72 : 140;
       chart.timeScale().setVisibleLogicalRange({
@@ -515,7 +435,7 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       });
       fittedKeyRef.current = fittedKey;
     }
-  }, [assetId, interval, parameters, series, showBoll, showMA, showVolume, subIndicator]);
+  }, [viewKey, interval, parameters, series, showBoll, showMA, showVolume, subIndicator]);
 
   const updatedLabel = useMemo(() => {
     if (!series) return "等待数据";
@@ -538,8 +458,10 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       price: latest.close,
       displaySymbol: series.display_symbol,
       isProxy: series.is_proxy,
+      stale: incrementalStatus !== "live",
     });
-  }, [assetId, latest, onLatestQuoteChange, series]);
+  }, [assetId, latest, onLatestQuoteChange, series, incrementalStatus]);
+  const inspectedCandle = inspectedTime === null ? null : series?.candles.find((bar) => bar.time === inspectedTime);
   const activeCandle = inspectedCandle ?? latest;
   const priceDigits = activeCandle && activeCandle.close < 10 ? 4 : 2;
   const activeCandleTime = activeCandle
@@ -585,7 +507,7 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
               实时代理 PAXG
             </button>
             <button className={goldSource === "exact" ? "active" : ""} type="button" onClick={() => setGoldSource("exact")}>
-              精确现货 XAU/USD（延迟2天）
+              现货 XAU/USD 历史线
             </button>
           </div>
         ) : null}
@@ -604,11 +526,13 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
           <button className={subIndicator === "RSI" ? "active" : ""} type="button" onClick={() => toggleSubIndicator("RSI")}>RSI</button>
           <button className={showVolume ? "active" : ""} type="button" onClick={() => setShowVolume((value) => !value)}>成交量</button>
           <button className={showParameters ? "active" : ""} type="button" onClick={() => setShowParameters((value) => !value)}>参数</button>
-          <button type="button" onClick={() => void toggleFullscreen()}>{isFullscreen ? "退出全屏" : "全屏"}</button>
-          <span className={`incremental-status ${incrementalStatus}`}>
+          {canFullscreen && <button type="button" onClick={() => void toggleFullscreen().catch(() => setCanFullscreen(false))}>{isFullscreen ? "退出全屏" : "全屏"}</button>}
+          <span className={`incremental-status ${incrementalStatus}`} role="status">
             {incrementalStatus === "live"
-              ? showingExactGold ? "历史数据 · 延迟2天" : assetId === "gold" ? "2秒实时代理" : "2秒增量"
-              : incrementalStatus === "retrying" ? "正在重连" : "正在连接"}
+              ? showingExactGold ? "历史数据 · 5分钟刷新" : assetId === "gold" ? "2秒实时代理" : "2秒增量"
+              : incrementalStatus === "recovering" ? "正在补齐 K 线"
+              : incrementalStatus === "retrying" ? "更新中断，正在重试"
+              : incrementalStatus === "failed" ? "加载失败" : "正在连接"}
           </span>
         </div>
       </div>
@@ -631,9 +555,9 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       <div className="native-chart-meta">
         <div>
           <strong>{series?.display_symbol ?? (assetId === "gold" ? "XAU/USD" : `${symbol}/USDT`)}</strong>
-          <span>{series?.provider ?? "Binance Spot"} · 服务器转发</span>
+          <span>{series?.provider ?? "等待数据源"} · 服务器转发</span>
         </div>
-        <span>更新于 {updatedLabel}</span>
+        <span>{series ? `${series.candles.length} 根 · 更新于 ${updatedLabel}` : updatedLabel}</span>
       </div>
 
       {activeCandle ? (
@@ -656,9 +580,9 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
 
       {assetId === "gold" ? (
         <div className="proxy-notice" role="note">
-          <strong>{showingExactGold ? "XAU/USD 精确历史行情" : "PAXG 实时黄金代理行情"}</strong>
+          <strong>{incrementalStatus === "retrying" ? "黄金 K 线更新中断" : showingExactGold ? "XAU/USD 现货历史行情" : goldSource === "exact" ? "现货暂不可用，已切换到 PAXG 代理" : "PAXG 实时黄金代理行情"}</strong>
           <span>{series?.proxy_notice ?? (showingExactGold
-            ? "现货 XAU/USD 聚合报价；Massive 免费方案延迟 2 天，不会随当前价格实时跳动。"
+            ? "XAU/USD 现货历史报价可能有延迟，请以最后一根 K 线的时间为准。"
             : "当前 K 线使用 PAXG/USDT 实时代理黄金走势；它接近但不等同于现货 XAU/USD。")}</span>
         </div>
       ) : null}
@@ -676,7 +600,7 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
 
       <p className="chart-hint">拖动查看历史，滚轮或双指缩放；指标仅供学习分析，不构成交易建议。</p>
       <p className="chart-credit">
-        行情由 Binance Spot 提供并经 ChainScope 服务器缓存转发；图表使用
+        {series ? `行情由 ${series.provider} 提供，经 ChainScope 服务器缓存转发。` : ""}图表使用
         {" "}<a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a>。
       </p>
     </div>

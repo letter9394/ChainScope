@@ -59,6 +59,7 @@ export function useLiquidationStream(assetId: string): LiquidationStats {
     let lastEventAt: string | null = null;
 
     const publish = (status: LiquidationStatus, eventTime?: number) => {
+      if (stopped) return;
       const cutoff = Date.now() - 5 * 60_000;
       events = events.filter((event) => event.timestamp >= cutoff);
       const longUsd = events.filter((event) => event.side === "long").reduce((sum, event) => sum + event.notional, 0);
@@ -76,7 +77,14 @@ export function useLiquidationStream(assetId: string): LiquidationStats {
     const connect = () => {
       if (stopped) return;
       publish("connecting");
-      socket = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
+      try {
+        socket = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
+      } catch {
+        socket = null;
+        publish("offline");
+        reconnectTimer = window.setTimeout(connect, 5_000);
+        return;
+      }
       socket.onopen = () => publish("live");
       socket.onmessage = (message) => {
         try {
@@ -104,7 +112,7 @@ export function useLiquidationStream(assetId: string): LiquidationStats {
     };
 
     connect();
-    const pruneTimer = window.setInterval(() => publish(socket?.readyState === WebSocket.OPEN ? "live" : "offline"), 15_000);
+    const pruneTimer = window.setInterval(() => publish(socket && socket.readyState === WebSocket.OPEN ? "live" : "offline"), 15_000);
     return () => {
       stopped = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);

@@ -12,6 +12,7 @@ export interface MarketCoin {
   price_change_percentage_7d: number | null;
   last_updated: string | null;
   sparkline: number[];
+  is_stale?: boolean;
 }
 
 export interface HistoryPoint {
@@ -39,6 +40,7 @@ export interface CandleSeries {
   provider: string;
   is_proxy: boolean;
   proxy_notice: string | null;
+  is_stale?: boolean;
   updated_at: string;
   candles: CandlePoint[];
 }
@@ -498,6 +500,8 @@ export interface AlertEvent {
 
 export interface AlertEvaluationResponse {
   evaluated_rules: number;
+  skipped_rules?: number;
+  skipped_rule_ids?: number[];
   triggered_events: AlertEvent[];
   active_events: AlertEvent[];
 }

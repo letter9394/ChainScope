@@ -1,17 +1,28 @@
 from __future__ import annotations
 
+import asyncio
+import math
+from datetime import UTC, datetime
+
 from sqlalchemy import delete, select
 
 from app.config import Settings
 from app.database import AlertEventRow, AlertRuleRow, Database, NotificationDeliveryRow, utcnow
-from app.models import AlertEvaluationResponse, AlertEvent, AlertRule, AlertRuleCreate
+from app.models import (
+    AlertEvaluationResponse, AlertEvent, AlertRule, AlertRuleCreate, DerivativesSnapshot, NewsResponse,
+)
 from app.services.derivatives import get_derivatives_snapshot
-from app.services.market import CoinGeckoClient, SUPPORTED_COINS
+from app.services.market import CoinGeckoClient, MarketDataError, SUPPORTED_COINS
 from app.services.news import get_news
 from app.services.risk import assess_risk
 
 
 METRIC_LABELS = {"risk_score": "综合风险分", "price_change_24h": "24 小时涨跌幅"}
+
+
+def _timestamp(value: datetime) -> str:
+    # SQLite strips timezone information from the UTC timestamps we write.
+    return (value if value.tzinfo is not None else value.replace(tzinfo=UTC)).isoformat()
 
 
 class DuplicateAlertRuleError(Exception):
@@ -30,8 +41,8 @@ class AlertRepository:
         return AlertRule(
             id=row.id, coin_id=row.coin_id, symbol=row.symbol, metric=row.metric,
             operator=row.operator, threshold=row.threshold, enabled=row.enabled,
-            is_triggered=row.is_triggered, created_at=row.created_at.isoformat(),
-            last_triggered_at=row.last_triggered_at.isoformat() if row.last_triggered_at else None,
+            is_triggered=row.is_triggered, created_at=_timestamp(row.created_at),
+            last_triggered_at=_timestamp(row.last_triggered_at) if row.last_triggered_at else None,
         )
 
     @staticmethod
@@ -40,8 +51,8 @@ class AlertRepository:
             id=row.id, rule_id=row.rule_id, coin_id=row.coin_id, symbol=row.symbol,
             metric=row.metric, operator=row.operator, threshold=row.threshold,
             observed_value=row.observed_value, severity=row.severity, title=row.title,
-            message=row.message, triggered_at=row.triggered_at.isoformat(),
-            acknowledged_at=row.acknowledged_at.isoformat() if row.acknowledged_at else None,
+            message=row.message, triggered_at=_timestamp(row.triggered_at),
+            acknowledged_at=_timestamp(row.acknowledged_at) if row.acknowledged_at else None,
         )
 
     @staticmethod
@@ -138,16 +149,23 @@ class AlertRepository:
             return self._event_model(row)
 
     def evaluate(self, readings: dict[tuple[str, str], float]) -> list[AlertEvent]:
+        return self.evaluate_with_status(readings).triggered_events
+
+    def evaluate_with_status(self, readings: dict[tuple[str, str], float]) -> AlertEvaluationResponse:
+        # Rules can be paused or deleted while providers are responding.
+        # Count the same enabled rows we actually evaluate in this transaction.
         triggered: list[AlertEvent] = []
+        skipped: list[int] = []
         now = utcnow()
         with self.database.session() as session:
             rows = session.scalars(select(AlertRuleRow).where(
                 AlertRuleRow.user_id == self.user_id, AlertRuleRow.enabled.is_(True),
-            ).order_by(AlertRuleRow.id)).all()
+            ).order_by(AlertRuleRow.id).with_for_update()).all()
             for row in rows:
                 rule = self._rule_model(row)
                 observed = readings.get((rule.coin_id, rule.metric))
-                if observed is None:
+                if observed is None or not math.isfinite(observed):
+                    skipped.append(rule.id)
                     continue
                 condition_met = observed >= rule.threshold if rule.operator == "gte" else observed <= rule.threshold
                 if not condition_met:
@@ -169,7 +187,13 @@ class AlertRepository:
                 session.flush()
                 triggered.append(self._event_model(event_row))
             session.commit()
-        return triggered
+        return AlertEvaluationResponse(
+            evaluated_rules=len(rows) - len(skipped),
+            skipped_rules=len(skipped),
+            skipped_rule_ids=skipped,
+            triggered_events=triggered,
+            active_events=self.list_events(unacknowledged_only=True),
+        )
 
     @staticmethod
     def _severity(rule: AlertRule, observed: float) -> str:
@@ -189,38 +213,55 @@ class AlertRepository:
         )
 
 
+async def _price_readings(client: CoinGeckoClient) -> dict[tuple[str, str], float]:
+    return {
+        (market.id, "price_change_24h"): market.price_change_percentage_24h
+        for market in await client.get_markets()
+        if not market.is_stale and market.price_change_percentage_24h is not None
+    }
+
+
+async def _risk_reading(
+    client: CoinGeckoClient, coin_id: str, settings: Settings | None,
+) -> dict[tuple[str, str], float]:
+    history = await client.get_history(coin_id, 30)
+    if any(
+        not math.isfinite(point.price) or point.price <= 0
+        or (point.volume is not None and (not math.isfinite(point.volume) or point.volume < 0))
+        for point in history
+    ):
+        raise MarketDataError("Invalid historical data")
+    derivatives = news = None
+    if settings is not None:
+        # Use the same optional inputs and fallback behavior as the dashboard.
+        derivatives, news = await asyncio.gather(
+            get_derivatives_snapshot(settings, coin_id),
+            get_news(settings, coin_id=coin_id, limit=6),
+            return_exceptions=True,
+        )
+    assessment = assess_risk(
+        coin_id, SUPPORTED_COINS[coin_id], history,
+        derivatives=derivatives if isinstance(derivatives, DerivativesSnapshot) else None,
+        news_articles=news.articles if isinstance(news, NewsResponse) else None,
+    )
+    return {(coin_id, "risk_score"): float(assessment.score)}
+
+
 async def evaluate_alert_rules(
     repository: AlertRepository,
     client: CoinGeckoClient,
     settings: Settings | None = None,
 ) -> AlertEvaluationResponse:
     rules = repository.list_rules(enabled_only=True)
-    readings: dict[tuple[str, str], float] = {}
+    coins = {rule.coin_id for rule in rules if rule.metric == "risk_score"}
+    requests = [_risk_reading(client, coin_id, settings) for coin_id in coins]
     if any(rule.metric == "price_change_24h" for rule in rules):
-        markets = await client.get_markets()
-        market_by_id = {market.id: market for market in markets}
-        for rule in rules:
-            market = market_by_id.get(rule.coin_id)
-            if rule.metric == "price_change_24h" and market and market.price_change_percentage_24h is not None:
-                readings[(rule.coin_id, rule.metric)] = market.price_change_percentage_24h
-    for coin_id in {rule.coin_id for rule in rules if rule.metric == "risk_score"}:
-        history = await client.get_history(coin_id, 30)
-        derivatives = None
-        articles = None
-        if settings is not None:
-            try:
-                derivatives = await get_derivatives_snapshot(settings, coin_id)
-                articles = (await get_news(settings, coin_id=coin_id, limit=6)).articles
-            except (RuntimeError, ValueError):
-                pass
-        assessment = assess_risk(
-            coin_id, SUPPORTED_COINS[coin_id], history,
-            derivatives=derivatives, news_articles=articles,
-        )
-        readings[(coin_id, "risk_score")] = float(assessment.score)
-    triggered_events = repository.evaluate(readings)
-    return AlertEvaluationResponse(
-        evaluated_rules=sum((rule.coin_id, rule.metric) in readings for rule in rules),
-        triggered_events=triggered_events,
-        active_events=repository.list_events(unacknowledged_only=True),
-    )
+        requests.append(_price_readings(client))
+    readings: dict[tuple[str, str], float] = {}
+    for result in await asyncio.gather(*requests, return_exceptions=True):
+        if isinstance(result, (MarketDataError, TimeoutError, ValueError, ArithmeticError)):
+            continue
+        if isinstance(result, BaseException):
+            raise result
+        readings.update(result)
+    return repository.evaluate_with_status(readings)

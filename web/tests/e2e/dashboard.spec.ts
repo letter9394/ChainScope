@@ -77,7 +77,7 @@ async function mockApi(page: Page) {
     if (url.pathname.endsWith("/risk")) {
       const coinId = url.pathname.split("/")[3];
       return json(route, {
-        coin_id: coinId, symbol: "BTC", score: 42, level: "medium", level_label: "中风险",
+        coin_id: coinId, symbol: markets.find((market) => market.id === coinId)?.symbol, score: 42, level: "medium", level_label: "中风险",
         summary: "测试风险摘要", metrics: [], sample_days: 30, calculated_at: now, market_context: null,
       });
     }
@@ -250,9 +250,11 @@ async function mockApi(page: Page) {
 }
 
 test.beforeEach(async ({ page }) => {
+  await page.routeWebSocket(/.*/, () => {});
   await mockApi(page);
   await page.route("https://www.tradingview-widget.com/**", (route) => route.abort());
   await page.goto("/");
+  await expect(page.locator(".market-grid .coin-price")).toHaveCount(4);
   await expect(page.getByRole("heading", { name: "Bitcoin K线图" })).toBeVisible();
 });
 
@@ -497,8 +499,8 @@ test("keeps the alert setup readable on a narrow phone", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
   const alerts = page.locator("#alerts");
-  await alerts.scrollIntoViewIfNeeded();
   await expect(alerts.getByRole("heading", { name: "设置监控规则" })).toBeVisible();
+  await alerts.scrollIntoViewIfNeeded();
   await expect(alerts.getByRole("button", { name: "保存这条提醒" })).toBeVisible();
   await expect(alerts.getByRole("heading", { name: "预警事件" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
@@ -558,4 +560,177 @@ test("shows a loading state instead of a login prompt while checking the session
   await expect(alerts.getByText("登录后启用个人风险预警")).toHaveCount(0);
   finishSessionCheck();
   await expect(alerts.getByRole("heading", { name: "设置监控规则" })).toBeVisible();
+});
+
+test("does not substitute a crypto quote or watchlist action for unavailable XAU", async ({ page }) => {
+  await page.clock.install();
+  await page.reload();
+  await page.getByRole("button", { name: /XAU Gold Spot/ }).click();
+  await expect(page.locator(".current-quote")).toContainText("4,290.00");
+  await page.route("**/api/markets", (route) => json(route, markets.slice(0, 3)));
+  await page.clock.fastForward(15_100);
+  await expect(page.locator(".current-quote")).toContainText("参考价暂缺");
+  await expect(page.locator(".current-quote")).not.toContainText("84,000");
+  await expect(page.locator(".chart-actions button")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /XAU Gold Spot/ })).toHaveAttribute("aria-pressed", "true");
+  await page.route("**/api/markets", (route) => json(route, markets));
+  await page.clock.fastForward(15_100);
+  await expect(page.locator(".current-quote")).toContainText("4,290.00");
+});
+
+test("isolates subscriptions and retries only the failed feed after switching coins", async ({ page }) => {
+  await page.clock.install();
+  let btcPollStarted = false;
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  let newsAttempts = 0;
+  const article = (title: string) => ({
+    analysis_mode: "rules", notice: "测试", articles: [{
+      id: title, title, summary: "摘要", sentiment: "neutral", sentiment_label: "中性",
+      source: "Test", related_symbols: [], url: "https://example.com", published_at: now,
+    }],
+  });
+  await page.route("**/api/news?*", (route) => {
+    if (route.request().url().includes("bitcoin")) return json(route, article("BTC headline"));
+    return ++newsAttempts === 1 ? json(route, {}, 503) : json(route, article("ETH headline"));
+  });
+  await page.reload();
+  await expect(page.getByText("BTC headline")).toBeVisible();
+  await expect(page.locator(".risk-title")).toContainText("BTC");
+  await page.route("**/api/coins/bitcoin/risk?*", async (route) => {
+    btcPollStarted = true;
+    await wait;
+    await route.fallback();
+  });
+  await page.clock.fastForward(10_100);
+  await expect.poll(() => btcPollStarted).toBe(true);
+  await page.getByRole("button", { name: /ETH Ethereum/ }).click();
+  await expect(page.locator(".risk-title")).toContainText("ETH");
+  release();
+  await expect(page.getByText("BTC headline")).toHaveCount(0);
+  await page.getByRole("button", { name: "重试新闻" }).click();
+  await expect(page.getByText("ETH headline")).toBeVisible();
+  await expect(page.locator(".risk-title")).toContainText("ETH");
+  await expect(page.locator(".risk-panel")).toContainText("仅基础指标");
+});
+
+test("rejects mismatched risk data and labels a retained score on a failed refresh", async ({ page }) => {
+  await page.clock.install();
+  let attempt = 0;
+  await page.route("**/api/coins/bitcoin/risk?*", (route) => {
+    if (++attempt === 1) return json(route, { coin_id: "solana", score: 99 });
+    if (attempt === 3) return json(route, {}, 503);
+    return route.fallback();
+  });
+  await page.reload();
+  const risk = page.locator(".risk-panel");
+  await expect(risk).toContainText("风险评分暂不可用");
+  await expect(risk).not.toContainText("99");
+  await page.getByRole("button", { name: "重试评分" }).click();
+  await expect(risk.locator(".risk-score")).toContainText("42");
+  await page.clock.fastForward(10_100);
+  await expect(risk).toContainText("上次评分");
+  await expect(risk.locator(".risk-score")).toContainText("42");
+  await page.clock.fastForward(10_100);
+  await expect(risk).not.toContainText("更新失败");
+  await expect(risk.locator(".risk-score")).toContainText("42");
+});
+
+test("retains the selected asset through sign-in and reports a skipped first check", async ({ page }) => {
+  await page.getByRole("button", { name: /ETH Ethereum/ }).click();
+  await page.getByRole("button", { name: "设置 ETH 预警" }).click();
+  await page.route("**/api/auth/login", (route) => json(route, {
+    id: 41, email: "test@example.com", created_at: now, email_verified: true,
+  }));
+  let created = false;
+  await page.route("**/api/alerts/rules", (route) => {
+    const rule = {
+      id: 27, coin_id: "ethereum", symbol: "ETH", metric: "risk_score", operator: "gte",
+      threshold: 42, enabled: true, is_triggered: false, created_at: now, last_triggered_at: null,
+    };
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON()).toMatchObject({ coin_id: "ethereum", threshold: 42 });
+      created = true;
+      return json(route, rule, 201);
+    }
+    return json(route, created ? [rule] : []);
+  });
+  await page.route("**/api/alerts/evaluate", (route) => json(route, {
+    evaluated_rules: 0, skipped_rules: 1, skipped_rule_ids: [27], triggered_events: [], active_events: [],
+  }));
+  await page.getByLabel("邮箱").fill("test@example.com");
+  await page.getByLabel("密码").fill("test-password-1");
+  await page.getByRole("button", { name: "登录 ChainScope" }).click();
+  const form = page.locator(".alert-form");
+  await expect(form.getByLabel("资产")).toHaveValue("ethereum");
+  await expect(form.locator(".reading-preview")).toContainText("距报警线 23 分");
+  await form.getByRole("spinbutton").fill("-1");
+  await expect(form.getByRole("spinbutton")).toHaveAttribute("min", "0");
+  await form.getByRole("button", { name: "保存这条提醒" }).click();
+  expect(created).toBe(false);
+  await form.getByRole("spinbutton").fill("42");
+  await expect(form.locator(".reading-preview")).toContainText("已满足条件");
+  await form.getByRole("button", { name: "保存这条提醒" }).click();
+  await expect(page.locator(".alert-feedback.warning")).toContainText("首次检查暂未完成");
+  await page.getByRole("button", { name: "立即检查" }).click();
+  await expect(page.locator(".alert-feedback.warning")).toContainText("1 条规则未检查");
+  await expect(page.locator(".alert-feedback")).not.toContainText("没有新增预警");
+});
+
+test("filters recent events by asset and acknowledgement and jumps to the right chart", async ({ page }) => {
+  await page.route("**/api/auth/me", (route) => json(route, {
+    id: 7, email: "events@example.com", created_at: now, email_verified: true,
+  }));
+  await page.route("**/api/alerts/events?*", (route) => json(route, markets.slice(0, 3).map((coin, i) => ({
+    id: i + 1, coin_id: coin.id, symbol: coin.symbol, severity: "warning", title: `${coin.symbol} 风险事件`,
+    message: "测试", triggered_at: now, acknowledged_at: i === 2 ? now : null,
+  }))));
+  await page.reload();
+  await page.getByLabel("筛选确认状态").selectOption("pending");
+  await expect(page.locator(".event-item")).toHaveCount(2);
+  await page.getByLabel("筛选预警资产").selectOption("solana");
+  await expect(page.locator(".event-list")).toContainText("没有预警事件");
+  await page.getByLabel("筛选确认状态").selectOption("acknowledged");
+  await expect(page.locator(".event-item")).toHaveCount(1);
+  await page.getByRole("button", { name: "查看 SOL 行情 ↗" }).click();
+  await expect(page.getByRole("heading", { name: "Solana K线图" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /SOL Solana/ })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("visitors can open and share public asset links without account parameters", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { writeText: async () => { throw new Error("not allowed"); } },
+    });
+  });
+  await page.goto("/?asset=eth&private=keep-out#chart");
+  await expect(page.locator(".chart-panel h2")).toHaveText("Ethereum K线图");
+  await expect(page.locator(".risk-title h2")).toContainText("ETH");
+  await expect(page.locator("#news .kicker")).toContainText("ETH");
+  await page.getByRole("button", { name: "分享 ETH" }).click();
+  await expect(page.getByLabel("手动复制行情链接")).toHaveValue(`${new URL(page.url()).origin}/?asset=ETH`);
+  await page.getByRole("button", { name: /SOL Solana/ }).click();
+  await expect(page.getByRole("button", { name: "分享 SOL" })).toBeVisible();
+  await expect(page.getByLabel("手动复制行情链接")).toHaveCount(0);
+  await page.goto("/?asset=unknown");
+  await expect(page.locator(".chart-panel h2")).toHaveText("Bitcoin K线图");
+});
+
+test("anonymous users can switch all charts when snapshots and sockets fail", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "WebSocket", { configurable: true, value: undefined });
+    Object.defineProperty(AbortSignal.prototype, "throwIfAborted", { configurable: true, value: undefined });
+  });
+  await page.route("**/api/markets", (route) => json(route, {}, 503));
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "重试行情" })).toBeVisible();
+  await expect(page.locator(".market-grid button")).toHaveCount(4);
+  await page.getByRole("button", { name: /SOL Solana/ }).click();
+  await expect(page.locator(".risk-title h2")).toContainText("SOL");
+  await expect(page.locator(".ohlc-strip")).toContainText("4240.00");
+  await page.getByRole("button", { name: /XAU Gold Spot/ }).click();
+  await expect(page.locator(".current-quote")).toContainText("参考价暂缺");
+  await expect(page.getByTitle("XAU/USD TradingView 实时K线图")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(361);
 });

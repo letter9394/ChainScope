@@ -36,9 +36,52 @@ async def test_market_snapshot_falls_back_when_coingecko_is_unavailable(
     monkeypatch.setattr(client, "_get_binance_markets", binance_snapshot)
     monkeypatch.setattr(client, "_get_gold_market", no_gold)
 
+    cache.set("markets:usd:last-good", [fallback[0]], 3_600)
     result = await client.get_markets()
 
     assert [market.symbol for market in result] == ["BTC", "ETH", "SOL"]
+    assert not any(market.is_stale for market in result)
+    cache.clear()
+
+
+@pytest.mark.anyio
+async def test_emergency_snapshot_is_marked_stale_and_not_recached(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    cached = MarketCoin(id="bitcoin", symbol="BTC", name="Bitcoin", current_price=80_000)
+    cache.set("markets:usd:last-good", [cached], 3_600)
+
+    async def malformed(*args, **kwargs):
+        return [{"id": "bitcoin", "current_price": "invalid"}]
+
+    async def unavailable():
+        raise MarketDataError("Binance unavailable")
+
+    monkeypatch.setattr(client, "_get", malformed)
+    monkeypatch.setattr(client, "_get_binance_markets", unavailable)
+    result = await client._get_crypto_markets()
+    assert result[0].is_stale and not cached.is_stale
+    assert cache.get("markets:usd:crypto") is None
+    cache.clear()
+    with pytest.raises(MarketDataError):
+        await client._get_crypto_markets()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [None, "", "NaN", "inf", "bad"])
+async def test_invalid_change_does_not_become_zero(monkeypatch: pytest.MonkeyPatch, value) -> None:
+    client = CoinGeckoClient(Settings())
+
+    async def tickers(*args, **kwargs):
+        return [
+            {"symbol": "BTCUSDT", "lastPrice": "65000", "priceChangePercent": value},
+            {"symbol": "ETHUSDT", "lastPrice": "2300", "priceChangePercent": "0"},
+            {"symbol": "SOLUSDT", "lastPrice": "110"},
+        ], "test"
+
+    monkeypatch.setattr(client, "_get_binance", tickers)
+    markets = await client._get_binance_markets()
+    assert [coin.price_change_percentage_24h for coin in markets] == [None, 0, None]
 
 
 def test_binance_timestamp_is_normalized_to_iso_utc() -> None:
@@ -198,8 +241,9 @@ def test_binance_endpoint_fallbacks_are_ordered_and_deduplicated() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("invalid_data", [None, {"prices": [[1, "bad"], [2, 200]]}, {"total_volumes": [[]]}])
 async def test_history_falls_back_to_binance_when_coingecko_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, invalid_data,
 ) -> None:
     cache.clear()
     client = CoinGeckoClient(Settings())
@@ -209,6 +253,8 @@ async def test_history_falls_back_to_binance_when_coingecko_is_unavailable(
     ]
 
     async def unavailable(path: str, params: dict[str, object]) -> object:
+        if invalid_data is not None:
+            return invalid_data
         raise MarketDataError("CoinGecko unavailable")
 
     async def binance_history(coin_id: str, days: int) -> list[HistoryPoint]:
@@ -249,3 +295,41 @@ async def test_binance_history_paginates_multi_year_daily_candles(
     assert calls[0]["limit"] == 1_000
     assert calls[1]["limit"] == 200
     assert calls[1]["endTime"] == 200 * day_ms - 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asset_id", ["bitcoin", "gold"])
+async def test_backup_candles_keep_original_timestamp_and_expose_staleness(
+    monkeypatch: pytest.MonkeyPatch, asset_id: str,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings(
+        massive_api_key="test-key", candle_cache_seconds=0, gold_candle_cache_seconds=0,
+    ))
+    failed = False
+
+    async def binance(*args, **kwargs):
+        if failed:
+            raise MarketDataError("offline")
+        return [[1_700_000_000_000, 100, 105, 98, 103, 42],
+                [1_700_000_060_000, 103, 106, 101, 104, 51]], "test"
+
+    async def massive(*args, **kwargs):
+        if failed:
+            raise MarketDataError("offline")
+        return {"results": [
+            {"t": 1_700_000_000_000, "o": 100, "h": 105, "l": 98, "c": 103},
+            {"t": 1_700_000_060_000, "o": 103, "h": 106, "l": 101, "c": 104},
+        ]}
+
+    monkeypatch.setattr(client, "_get_binance", binance)
+    monkeypatch.setattr(client, "_get_massive", massive)
+    original = await client.get_candles(asset_id, "1m", 2)
+    failed = True
+    backup = await client.get_candles(asset_id, "1m", 2)
+    assert backup.is_stale and not original.is_stale
+    assert backup.updated_at == original.updated_at
+    assert backup.candles == original.candles
+    failed = False
+    assert not (await client.get_candles(asset_id, "1m", 2)).is_stale
+    cache.clear()

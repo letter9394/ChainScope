@@ -5,6 +5,7 @@ interface DerivativesPanelProps {
   snapshot: DerivativesSnapshot | null;
   liquidation: LiquidationStats;
   unavailable?: boolean;
+  stale?: boolean;
 }
 
 const compactUsd = new Intl.NumberFormat("zh-CN", {
@@ -16,7 +17,7 @@ const compactUsd = new Intl.NumberFormat("zh-CN", {
 
 const percent = (value: number | null, digits = 2) => value === null ? "暂不可用" : `${value >= 0 ? "+" : ""}${value.toFixed(digits)}%`;
 
-export function DerivativesPanel({ snapshot, liquidation, unavailable = false }: DerivativesPanelProps) {
+export function DerivativesPanel({ snapshot, liquidation, unavailable = false, stale = false }: DerivativesPanelProps) {
   if (unavailable) {
     return (
       <section className="derivatives-section panel">
@@ -34,7 +35,7 @@ export function DerivativesPanel({ snapshot, liquidation, unavailable = false }:
     <section className="derivatives-section panel">
       <div className="derivatives-heading">
         <div><p className="kicker">REAL-TIME DERIVATIVES</p><h2>实时衍生品风险</h2></div>
-        <span className={`derivatives-live ${snapshot?.available ? "live" : ""}`}><i /> {snapshot?.available ? "每10秒更新" : "数据暂不可用"}</span>
+        <span className={`derivatives-live ${snapshot?.available && !stale ? "live" : ""}`}><i /> {!snapshot?.available ? "数据暂不可用" : stale ? "上次快照 · 更新失败" : "每10秒更新"}</span>
       </div>
       <div className="derivatives-grid">
         <article><span>资金费率 / 8H</span><strong>{percent(snapshot?.funding_rate_percent ?? null, 4)}</strong><small>年化估算 {percent(snapshot?.annualized_funding_percent ?? null)}</small></article>

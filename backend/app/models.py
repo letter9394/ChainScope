@@ -1,19 +1,20 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 
-class MarketCoin(BaseModel):
+class MarketCoin(BaseModel, allow_inf_nan=False):
     id: str
     symbol: str
     name: str
     image: str | None = None
-    current_price: float
+    current_price: float = Field(gt=0)
     market_cap: float | None = None
     total_volume: float | None = None
     price_change_percentage_24h: float | None = None
     price_change_percentage_7d: float | None = None
     last_updated: str | None = None
+    is_stale: bool = False
     sparkline: list[float] = Field(default_factory=list)
 
 
@@ -40,6 +41,7 @@ class CandleSeries(BaseModel):
     provider: str
     is_proxy: bool = False
     proxy_notice: str | None = None
+    is_stale: bool = False
     updated_at: str
     candles: list[CandlePoint]
 
@@ -447,6 +449,7 @@ class SchedulerHealth(HealthCheck):
     last_evaluated_users: int = 0
     last_triggered_events: int = 0
     last_failed_users: int = 0
+    last_skipped_rules: int = 0
 
 
 class RiskDriftHealth(HealthCheck):
@@ -515,18 +518,28 @@ AlertMetric = Literal["risk_score", "price_change_24h"]
 AlertOperator = Literal["gte", "lte"]
 
 
-class AlertRuleCreate(BaseModel):
+class AlertRuleFields(BaseModel):
     coin_id: str
     metric: AlertMetric
     operator: AlertOperator
     threshold: float = Field(ge=-100, le=100)
 
 
+class AlertRuleCreate(AlertRuleFields):
+    # Existing rules may predate the score constraint. Keep them readable.
+    @field_validator("threshold")
+    @classmethod
+    def validate_score_threshold(cls, value: float, info: ValidationInfo) -> float:
+        if info.data.get("metric") == "risk_score" and value < 0:
+            raise ValueError("综合风险分阈值必须在 0 到 100 之间")
+        return value
+
+
 class AlertRuleStatusUpdate(BaseModel):
     enabled: bool
 
 
-class AlertRule(AlertRuleCreate):
+class AlertRule(AlertRuleFields):
     id: int
     symbol: str
     enabled: bool
@@ -553,6 +566,8 @@ class AlertEvent(BaseModel):
 
 class AlertEvaluationResponse(BaseModel):
     evaluated_rules: int
+    skipped_rules: int = 0
+    skipped_rule_ids: list[int] = Field(default_factory=list)
     triggered_events: list[AlertEvent]
     active_events: list[AlertEvent]
 

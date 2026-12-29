@@ -107,6 +107,7 @@ def test_identical_rule_is_rejected_without_affecting_other_rules_or_users(alert
     ).status_code == 201
     rule = {"coin_id": "bitcoin", "metric": "risk_score", "operator": "gte", "threshold": 0}
 
+    assert client.post("/api/alerts/rules", json={**rule, "threshold": -1}).status_code == 422
     first = client.post("/api/alerts/rules", json=rule)
     duplicate = client.post("/api/alerts/rules", json=rule)
 
@@ -143,11 +144,20 @@ def test_rule_can_be_paused_and_resumed_without_deleting_events(alert_client) ->
     assert paused.status_code == 200
     assert paused.json()["enabled"] is False
     assert len(client.get("/api/alerts/events").json()) == 1
-    assert client.post("/api/alerts/evaluate").json()["evaluated_rules"] == 0
+    inactive = client.post("/api/alerts/evaluate").json()
+    assert inactive["evaluated_rules"] == inactive["skipped_rules"] == 0
+    assert inactive["skipped_rule_ids"] == []
 
     resumed = client.patch(f"/api/alerts/rules/{rule_id}", json={"enabled": True})
     assert resumed.status_code == 200
     assert resumed.json()["enabled"] is True
+    market.change_24h = None
+    skipped = client.post("/api/alerts/evaluate")
+    assert skipped.status_code == 200
+    assert skipped.json()["evaluated_rules"] == 0
+    assert skipped.json()["skipped_rules"] == 1
+    assert skipped.json()["skipped_rule_ids"] == [rule_id]
+    market.change_24h = -6
     assert client.post("/api/alerts/evaluate").json()["triggered_events"] == []
     assert len(client.get("/api/alerts/events").json()) == 1
     assert client.patch("/api/alerts/rules/999999", json={"enabled": False}).status_code == 404

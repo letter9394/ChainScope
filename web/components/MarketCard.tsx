@@ -5,6 +5,7 @@ import type { MarketCoin } from "@/lib/types";
 interface MarketCardProps {
   coin: MarketCoin;
   active: boolean;
+  saved: boolean;
   onSelect: (coinId: string) => void;
 }
 
@@ -21,7 +22,40 @@ const priceCurrency = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 
-export function MarketCard({ coin, active, onSelect }: MarketCardProps) {
+function Sparkline({ prices }: { prices: number[] }) {
+  if (prices.length < 2 || !prices.every((value) => Number.isFinite(value) && value > 0)) return null;
+  const min = Math.min(...prices);
+  const span = Math.max(...prices) - min;
+  const points = prices.map((value, index) =>
+    `${(index * 90 / (prices.length - 1)).toFixed(1)},${span ? (30 - (value - min) / span * 28).toFixed(1) : 16}`
+  ).join(" ");
+  const up = prices[prices.length - 1] >= prices[0];
+  return (
+    <svg className="sparkline" viewBox="0 0 90 32" role="img" aria-label="近 7 日价格走势">
+      <polyline fill="none" stroke={up ? "var(--accent)" : "var(--danger)"} strokeWidth="1.5" strokeLinejoin="round" points={points} />
+    </svg>
+  );
+}
+
+function AssetIcon({ id }: { id: string }) {
+  return (
+    <span className={`asset-icon ${id}`} aria-hidden="true">
+      {id === "bitcoin" ? "₿" : id === "ethereum" ? (
+        <svg viewBox="0 0 20 32" width="19" height="26" fill="currentColor">
+          <path d="M10 0 0 16l10 6 10-6zM0 18l10 14 10-14-10 6z" />
+          <path d="M10 0v22l10-6zM10 24v8l10-14z" fill="#3447a1" />
+        </svg>
+      ) : id === "solana" ? (
+        <svg viewBox="0 0 24 20" width="21" height="18">
+          <path d="M4 0h20l-4 4H0z" fill="#68f8bf" /><path d="M0 8h20l4 4H4z" fill="#62c7e3" />
+          <path d="M4 16h20l-4 4H0z" fill="#a682ff" />
+        </svg>
+      ) : "Au"}
+    </span>
+  );
+}
+
+export function MarketCard({ coin, active, saved, onSelect }: MarketCardProps) {
   const change = coin.price_change_percentage_24h ?? 0;
   const positive = change >= 0;
   const previousPrice = useRef(coin.current_price);
@@ -44,29 +78,27 @@ export function MarketCard({ coin, active, onSelect }: MarketCardProps) {
       aria-pressed={active}
     >
       <div className="coin-heading">
-        {coin.image ? (
-          <img src={coin.image} alt="" width={38} height={38} />
-        ) : (
-          <span className="asset-fallback">Au</span>
-        )}
+        <AssetIcon id={coin.id} />
         <div>
-          <strong>{coin.symbol}</strong>
+          <strong>{coin.symbol}{saved && <i aria-label="已自选"> ★</i>}</strong>
           <span>{coin.name}</span>
         </div>
         {coin.price_change_percentage_24h == null ? (
-          <span className="change spot">现货</span>
+          <span className="change spot">{coin.id === "gold" ? "现货" : "涨跌暂缺"}</span>
         ) : (
           <span className={`change ${positive ? "positive" : "negative"}`}>
-            {positive ? "+" : ""}{change.toFixed(2)}%
+            <small>24h </small>{positive ? "+" : ""}{change.toFixed(2)}%
           </span>
         )}
       </div>
       <div className={`coin-price ${tickDirection ? `tick-${tickDirection}` : ""}`}>
         {priceCurrency.format(coin.current_price)}
+        {coin.sparkline?.length > 1 && <Sparkline prices={coin.sparkline} />}
       </div>
       <div className="coin-meta">
-        <span>{coin.id === "gold" ? "美元 / 金衡盎司" : `市值 ${coin.market_cap ? compactCurrency.format(coin.market_cap) : "—"}`}</span>
-        <span>{coin.id === "gold" ? "XAU/USD" : "24h"}</span>
+        <span>{coin.is_stale ? <b>历史快照</b> : coin.id === "gold" ? "美元 / 金衡盎司"
+          : coin.market_cap ? `市值 ${compactCurrency.format(coin.market_cap)}` : "美元报价"}</span>
+        <span>{coin.id === "gold" ? "XAU/USD" : coin.sparkline?.length > 1 ? "7 日走势" : ""}</span>
       </div>
     </button>
   );

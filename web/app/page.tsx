@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AlertCenter } from "@/components/AlertCenter";
 import { AccountPanel } from "@/components/AccountPanel";
@@ -8,10 +8,11 @@ import { DerivativesPanel } from "@/components/DerivativesPanel";
 import { MarketCard } from "@/components/MarketCard";
 import { NewsPanel } from "@/components/NewsPanel";
 import { RiskPanel } from "@/components/RiskPanel";
-import { CandlestickChart } from "@/components/CandlestickChart";
+import { CandlestickChart, type LatestChartQuote } from "@/components/CandlestickChart";
 import { ChartErrorBoundary } from "@/components/ChartErrorBoundary";
 import { GoldChart } from "@/components/GoldChart";
-import { useLiveCryptoPrices } from "@/hooks/useLiveCryptoPrices";
+import { useAssetDetails } from "@/hooks/useAssetDetails";
+import { mergeMarketSnapshot, useLiveCryptoPrices } from "@/hooks/useLiveCryptoPrices";
 import { useLiquidationStream } from "@/hooks/useLiquidationStream";
 import {
   addToWatchlist,
@@ -26,9 +27,7 @@ import {
   getAlertEvents,
   getAlertRules,
   getMarkets,
-  getNews,
   getNotificationSettings,
-  getRisk,
   getWatchlist,
   loginUser,
   logoutUser,
@@ -41,23 +40,15 @@ import {
   updateNotificationSettings,
 } from "@/lib/api";
 import type {
+  AlertEvaluationResponse,
   AlertEvent,
   AlertRule,
   AlertRuleInput,
   AuthUser,
   DriftEmailDelivery,
   MarketCoin,
-  NewsResponse,
   NotificationSettings,
-  RiskAssessment,
 } from "@/lib/types";
-
-interface ChartQuote {
-  assetId: string;
-  price: number;
-  displaySymbol: string;
-  isProxy: boolean;
-}
 
 type AlertFeedback = { tone: "success" | "warning" | "error"; message: string };
 
@@ -67,15 +58,84 @@ const priceCurrency = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 
+const publicAssets = [
+  { id: "bitcoin", symbol: "BTC", name: "Bitcoin" },
+  { id: "ethereum", symbol: "ETH", name: "Ethereum" },
+  { id: "solana", symbol: "SOL", name: "Solana" },
+  { id: "gold", symbol: "XAU", name: "Gold Spot" },
+];
+
+function ShareAsset({ symbol }: { symbol: string }) {
+  const [copied, setCopied] = useState(false);
+  const [manualLink, setManualLink] = useState("");
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const copy = async () => {
+    // Only public asset identifiers belong in shared links.
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("asset", symbol);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      setManualLink("");
+      setCopied(true);
+    } catch {
+      setManualLink(url.href);
+    }
+  };
+  return (
+    <div className="asset-share">
+      <button type="button" onClick={() => void copy()} aria-live="polite">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+          <path d="M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2" />
+        </svg>
+        {copied ? "链接已复制" : `分享 ${symbol}`}
+      </button>
+      {manualLink && <input type="text" aria-label="手动复制行情链接" readOnly value={manualLink}
+        autoFocus onFocus={(event) => event.target.select()} onClick={(event) => event.currentTarget.select()} />}
+    </div>
+  );
+}
+
 const MARKET_REFRESH_MS = 15_000;
-const RISK_REFRESH_MS = 10_000;
 const ALERT_REFRESH_MS = 60_000;
+
+function evaluationFeedback(result: AlertEvaluationResponse, createdId?: number): AlertFeedback {
+  const skipped = result.skipped_rules ?? 0;
+  const added = result.triggered_events.length;
+  if (skipped > 0) {
+    const saved = createdId === undefined ? ""
+      : result.skipped_rule_ids?.includes(createdId) ? "规则已保存，首次检查暂未完成。" : "规则已保存。";
+    return {
+      tone: "warning",
+      message: `${saved}已检查 ${result.evaluated_rules} 条，新增 ${added} 条预警。数据不足，${skipped} 条规则未检查，请稍后重试。`,
+    };
+  }
+  if (result.evaluated_rules === 0) {
+    return { tone: "warning", message: createdId === undefined
+      ? "本次没有检查任何规则，请确认已启用规则且数据可用。"
+      : "规则已保存，首次检查暂未完成。请稍后重试。" };
+  }
+  if (createdId !== undefined) {
+    return { tone: "success", message: result.triggered_events.some((event) => event.rule_id === createdId)
+      ? "规则已保存，并产生了新预警。请在事件列表中查看。"
+      : "规则已保存并完成首次检查。达到条件时会记录预警。" };
+  }
+  return { tone: "success", message: added
+    ? `检查完成，新增 ${added} 条预警。请在预警事件区查看并确认。`
+    : `检查完成，本次没有新增预警。已检查 ${result.evaluated_rules} 条规则。` };
+}
 
 export default function Home() {
   const [markets, setMarkets] = useState<MarketCoin[]>([]);
   const [selectedId, setSelectedId] = useState("bitcoin");
-  const [risk, setRisk] = useState<RiskAssessment | null>(null);
-  const [news, setNews] = useState<NewsResponse | null>(null);
+  const { risk, news } = useAssetDetails(selectedId);
+  const [draftCoin, setDraftCoin] = useState("bitcoin");
+  const [returnToAlerts, setReturnToAlerts] = useState(false);
+  const [marketError, setMarketError] = useState(false);
+  const marketRequest = useRef<AbortController | null>(null);
   const [watchlist, setWatchlist] = useState<string[]>([]);
   const [user, setUser] = useState<AuthUser | null | undefined>(undefined);
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettings | null>(null);
@@ -90,45 +150,59 @@ export default function Home() {
   const [alertsBusy, setAlertsBusy] = useState(false);
   const [alertsLoading, setAlertsLoading] = useState(true);
   const [alertFeedback, setAlertFeedback] = useState<AlertFeedback | null>(null);
+  const [watchlistError, setWatchlistError] = useState<string | null>(null);
   const [watchlistBusy, setWatchlistBusy] = useState(false);
   const [loadingMarkets, setLoadingMarkets] = useState(true);
-  const [loadingDetail, setLoadingDetail] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [chartQuote, setChartQuote] = useState<ChartQuote | null>(null);
+  const [chartQuote, setChartQuote] = useState<LatestChartQuote | null>(null);
   const liveMarketStatus = useLiveCryptoPrices(setMarkets);
   const liquidationStats = useLiquidationStream(selectedId);
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
+    const target = publicAssets.find((asset) => asset.symbol === query.get("asset")?.toUpperCase());
+    if (target) {
+      setSelectedId(target.id);
+      if (target.id !== "gold") setDraftCoin(target.id);
+    }
     setPasswordResetToken(query.get("reset_token"));
     setEmailVerificationToken(query.get("verify_email_token"));
   }, []);
 
+  const selectedAsset = publicAssets.find((asset) => asset.id === selectedId)!;
   const selectedCoin = useMemo(
-    () => markets.find((coin) => coin.id === selectedId) ?? markets[0],
+    () => markets.find((coin) => coin.id === selectedId),
     [markets, selectedId],
   );
-  const selectedChartQuote = selectedId === "gold" && chartQuote?.assetId === selectedId
-    ? chartQuote
-    : null;
+  const selectedChartQuote = chartQuote?.assetId === selectedId ? chartQuote : null;
+  const chartLabel = selectedChartQuote?.stale ? "上次 K 线报价"
+    : selectedChartQuote?.isProxy ? "K 线代理价"
+    : selectedId === "gold" ? "历史 K 线" : "K 线最新价";
   const displayedPanelPrice = selectedChartQuote?.price ?? selectedCoin?.current_price;
   const activeAlerts = useMemo(
     () => alertEvents.filter((event) => !event.acknowledged_at),
     [alertEvents],
   );
 
-  const loadMarkets = useCallback(async (signal?: AbortSignal) => {
+  const loadMarkets = useCallback(async () => {
+    if (marketRequest.current) return;
+    const controller = new AbortController();
+    marketRequest.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 30_000);
     setLoadingMarkets(true);
     try {
-      const result = await getMarkets(signal);
-      setMarkets(result);
-      setError(null);
-    } catch (reason) {
-      if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-        setError(reason instanceof Error ? reason.message : "行情加载失败");
-      }
+      const result = await getMarkets(controller.signal);
+      if (marketRequest.current !== controller) return;
+      setMarkets((current) => mergeMarketSnapshot(current, result));
+      setMarketError(false);
+    } catch {
+      if (marketRequest.current === controller) setMarketError(true);
     } finally {
-      setLoadingMarkets(false);
+      window.clearTimeout(timeout);
+      if (marketRequest.current === controller) {
+        marketRequest.current = null;
+        setLoadingMarkets(false);
+      }
     }
   }, []);
 
@@ -137,6 +211,7 @@ export default function Home() {
       getAlertRules(signal),
       getAlertEvents(signal),
     ]);
+    if (signal?.aborted) return;
     setAlertRules(rules);
     setAlertEvents(events);
   }, []);
@@ -153,6 +228,7 @@ export default function Home() {
           .then((items) => ({ items, error: null }))
           .catch(() => ({ items: [], error: "邮件投递记录暂时无法加载" })),
       ]);
+      if (signal?.aborted) return;
       setWatchlist(watchlistItems.map((item) => item.coin_id));
       setAlertRules(rules);
       setAlertEvents(events);
@@ -160,7 +236,7 @@ export default function Home() {
       setDriftEmailDeliveries(deliveryResult.items);
       setDriftEmailDeliveryError(deliveryResult.error);
     } finally {
-      setAlertsLoading(false);
+      if (!signal?.aborted) setAlertsLoading(false);
     }
   }, []);
 
@@ -213,28 +289,22 @@ export default function Home() {
     try {
       const result = await evaluateAlerts();
       await loadAlertData();
-      setAlertFeedback({
-        tone: "success",
-        message: result.triggered_events.length > 0
-          ? `检查完成，新增 ${result.triggered_events.length} 条预警。请在预警事件区查看并确认。`
-          : "检查完成，本次没有新增预警；规则会继续监控。",
-      });
+      setAlertFeedback(evaluationFeedback(result));
       setError(null);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "预警检查失败";
       setAlertFeedback({ tone: "error", message: `检查失败：${message}` });
-      setError(message);
     } finally {
       setAlertsBusy(false);
     }
   }, [loadAlertData, user]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadMarkets(controller.signal);
-    const marketRefreshTimer = window.setInterval(() => void loadMarkets(), MARKET_REFRESH_MS);
+    void loadMarkets();
+    const marketRefreshTimer = window.setInterval(loadMarkets, MARKET_REFRESH_MS);
     return () => {
-      controller.abort();
+      marketRequest.current?.abort();
+      marketRequest.current = null;
       window.clearInterval(marketRefreshTimer);
     };
   }, [loadMarkets]);
@@ -243,10 +313,12 @@ export default function Home() {
     const controller = new AbortController();
     void getCurrentUser(controller.signal)
       .then(async (currentUser) => {
+        if (controller.signal.aborted) return;
         setUser(currentUser);
         await loadPrivateData(controller.signal);
       })
       .catch(() => {
+        if (controller.signal.aborted) return;
         setUser(null);
         setAlertsLoading(false);
         setWatchlist([]);
@@ -260,12 +332,19 @@ export default function Home() {
   }, [loadPrivateData]);
 
   useEffect(() => {
-    if (!user) return;
-    const alertRefreshTimer = window.setInterval(() => {
-      void getAlertEvents().then(setAlertEvents).catch(() => undefined);
+    if (!user || alertsBusy || alertsLoading) return;
+    const controller = new AbortController();
+    let pending = false;
+    const timer = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
+      void loadAlertData(controller.signal).catch(() => undefined).finally(() => { pending = false; });
     }, ALERT_REFRESH_MS);
-    return () => window.clearInterval(alertRefreshTimer);
-  }, [user]);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [user, alertsBusy, alertsLoading, loadAlertData]);
 
   const authenticate = async (mode: "login" | "register", email: string, password: string) => {
     setAccountBusy(true);
@@ -275,7 +354,7 @@ export default function Home() {
       await loadPrivateData();
       setEmailVerificationMessage(
         mode === "register" && !authenticated.email_verified
-          ? "账号已创建。验证邮件已经发送；若暂未收到，可以点击重新发送。"
+          ? "账号已创建。现在可以设置站内预警。"
           : null,
       );
       setError(null);
@@ -329,6 +408,9 @@ export default function Home() {
     setAccountBusy(true);
     try {
       await logoutUser();
+      setReturnToAlerts(false);
+      setWatchlistError(null);
+      setDraftCoin("bitcoin");
       setUser(null);
       setWatchlist([]);
       setAlertRules([]);
@@ -405,12 +487,7 @@ export default function Home() {
       try {
         const result = await evaluateAlerts();
         await loadAlertData();
-        setAlertFeedback({
-          tone: "success",
-          message: result.triggered_events.length > 0
-            ? "规则已保存，并产生了新预警；请在事件列表中查看。"
-            : "规则已保存并完成首次检查；达到条件时会记录预警。",
-        });
+        setAlertFeedback(evaluationFeedback(result, created.id));
       } catch {
         setAlertFeedback({
           tone: "warning",
@@ -421,7 +498,6 @@ export default function Home() {
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "预警规则创建失败";
       setAlertFeedback({ tone: "error", message: `保存失败：${message}` });
-      setError(message);
     } finally {
       setAlertsBusy(false);
     }
@@ -439,7 +515,6 @@ export default function Home() {
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "预警规则删除失败";
       setAlertFeedback({ tone: "error", message: `删除失败：${message}` });
-      setError(message);
     } finally {
       setAlertsBusy(false);
     }
@@ -461,7 +536,6 @@ export default function Home() {
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "预警规则状态更新失败";
       setAlertFeedback({ tone: "error", message: `状态更新失败：${message}` });
-      setError(message);
     } finally {
       setAlertsBusy(false);
     }
@@ -478,7 +552,6 @@ export default function Home() {
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "预警确认失败";
       setAlertFeedback({ tone: "error", message: `确认失败：${message}` });
-      setError(message);
     } finally {
       setAlertsBusy(false);
     }
@@ -487,11 +560,11 @@ export default function Home() {
   const toggleWatchlist = async () => {
     if (!selectedCoin || watchlistBusy) return;
     if (!user) {
-      setError("请先登录，再保存个人自选资产。");
       document.querySelector("#account")?.scrollIntoView({ behavior: "smooth" });
       return;
     }
     setWatchlistBusy(true);
+    setWatchlistError(null);
     try {
       if (watchlist.includes(selectedCoin.id)) {
         await removeFromWatchlist(selectedCoin.id);
@@ -501,79 +574,180 @@ export default function Home() {
         setWatchlist((items) => [...new Set([...items, selectedCoin.id])]);
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "自选列表更新失败");
+      setWatchlistError(reason instanceof Error ? reason.message : "自选列表更新失败");
     } finally {
       setWatchlistBusy(false);
     }
   };
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoadingDetail(true);
-    setRisk(null);
-    const detailRequest = selectedId === "gold"
-      ? Promise.all([Promise.resolve(null), getNews(selectedId, 6, controller.signal)])
-      : Promise.all([
-          getRisk(selectedId, 30, controller.signal),
-          getNews(selectedId, 6, controller.signal),
-        ]);
-    detailRequest
-      .then(([riskResult, newsResult]) => {
-        setRisk(riskResult);
-        setNews(newsResult);
-        setError(null);
-      })
-      .catch((reason) => {
-        if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-          setError(reason instanceof Error ? reason.message : "风险分析加载失败");
-        }
-      })
-      .finally(() => setLoadingDetail(false));
-    return () => controller.abort();
-  }, [selectedId]);
+  const startAlert = () => {
+    if (selectedId === "gold") return;
+    setDraftCoin(selectedId);
+    setAlertFeedback(null);
+    setReturnToAlerts(true);
+    if (!user) document.getElementById("account")?.scrollIntoView();
+  };
 
   useEffect(() => {
-    if (selectedId === "gold") return;
-    const refreshTimer = window.setInterval(() => {
-      void getRisk(selectedId, 30)
-        .then((result) => setRisk(result))
-        .catch(() => undefined);
-    }, RISK_REFRESH_MS);
-    return () => window.clearInterval(refreshTimer);
-  }, [selectedId]);
+    if (user && !alertsLoading && returnToAlerts) {
+      document.getElementById("alerts")?.scrollIntoView();
+      document.getElementById("alert-asset")?.focus({ preventScroll: true });
+      setReturnToAlerts(false);
+    }
+  }, [user, alertsLoading, returnToAlerts]);
+
+  useEffect(() => {
+    if (passwordResetToken || emailVerificationToken) document.getElementById("account")?.scrollIntoView();
+  }, [passwordResetToken, emailVerificationToken]);
 
   return (
-    <main>
+    <main id="top">
       <header className="site-header">
         <a className="brand" href="#top" aria-label="ChainScope 首页">
-          <span className="brand-mark">CS</span>
+          <img src="/icon.svg" width="34" height="34" alt="" />
           <span>ChainScope</span>
         </a>
-        <div className={`live-status ${liveMarketStatus}`} role="status" aria-live="polite">
-          <i /> {liveMarketStatus === "live" ? "实时行情已连接" : liveMarketStatus === "connecting" ? "正在连接实时行情" : "15秒轮询模式"}
-        </div>
-        <a className="account-link" href="#account">{user ? user.email : "登录 / 注册"}</a>
-        <a className="github-link" href="https://github.com/letter9394/ChainScope" target="_blank" rel="noreferrer">
-          GitHub ↗
-        </a>
+        <nav aria-label="主导航">
+          <a href="#markets">行情</a>
+          <a href="#news">新闻</a>
+          <a href="#alerts">预警{activeAlerts.length > 0 && <b>{activeAlerts.length}</b>}</a>
+        </nav>
+        <a className="account-link" href="#account">{user === undefined ? "账户" : user ? user.email : "登录 / 注册"}</a>
       </header>
 
-      <section className="hero" id="top">
-        <div>
-          <p className="kicker">DIGITAL ASSETS · GOLD · RISK ALERTS</p>
-          <h1>看见波动，也看懂风险。</h1>
-          <p className="hero-copy">
-            ChainScope 将加密资产与黄金行情、专业 K 线、新闻情绪和可解释风险信号集中在一个界面。
-            支持从分钟线到周线的多周期观察，适合研究、学习与市场跟踪。
-          </p>
+      <div className="market-heading" id="markets">
+        <h1>市场概览</h1>
+        <ShareAsset key={selectedId} symbol={selectedAsset.symbol} />
+        <div className={`live-status ${liveMarketStatus}`} role="status" aria-live="polite">
+          <i /> {liveMarketStatus === "live" ? "加密行情实时推送" : liveMarketStatus === "connecting" ? "正在连接实时行情" : "15 秒轮询模式"}
         </div>
-        <div className="hero-meta">
-          <span>行情来源</span><strong>Binance · Gold API · 服务器转发</strong>
-          <span>K线周期</span><strong>1 分钟 — 周线</strong>
-          <span>行情更新</span><strong>{liveMarketStatus === "live" ? "约 1 秒实时推送" : "每 15 秒"}</strong>
-        </div>
+      </div>
+
+      {marketError && (
+        <section className="feed-warning" role="alert">
+          <span>行情快照更新失败，部分报价可能已过期。</span>
+          <button type="button" disabled={loadingMarkets} onClick={() => void loadMarkets()}>重试行情</button>
+        </section>
+      )}
+
+      {activeAlerts.length > 0 ? (
+        <section className={`alert-banner ${activeAlerts[0].severity}`} role="alert">
+          <div>
+            <span>{activeAlerts.length} 条风险事件待确认</span>
+            <strong>{activeAlerts[0].title}</strong>
+            <p>{activeAlerts[0].message}</p>
+          </div>
+          <a href="#alerts">查看预警中心</a>
+        </section>
+      ) : null}
+
+      <section className="market-grid" aria-label="核心资产行情">
+        {publicAssets.map((asset) => {
+          const quote = markets.find((coin) => coin.id === asset.id);
+          return quote ? (
+            <MarketCard key={asset.id} coin={quote} active={asset.id === selectedId}
+              saved={watchlist.includes(asset.id)} onSelect={setSelectedId} />
+          ) : (
+            <button key={asset.id} type="button" className={`market-card missing-quote ${selectedId === asset.id ? "active" : ""}`}
+              aria-pressed={selectedId === asset.id} onClick={() => setSelectedId(asset.id)}>
+              <strong>{asset.symbol} {asset.name}</strong>
+              <span>{loadingMarkets && !marketError && !markets.length ? "正在获取报价…" : asset.id === "gold" ? "现货报价暂缺" : "报价暂缺"}</span>
+              <small>查看{asset.id === "gold" ? "黄金" : asset.symbol} K 线 →</small>
+            </button>
+          );
+        })}
       </section>
 
+      <section className="dashboard-grid" id="chart">
+        <div className="panel chart-panel">
+          <div className="panel-header">
+            <div>
+              <h2>{selectedId === "gold" ? "黄金 K线图" : `${selectedCoin?.name ?? selectedAsset.name} K线图`}</h2>
+              <div className="chart-actions">
+                {selectedCoin && (
+                  <button
+                    className={`watch-button ${watchlist.includes(selectedCoin.id) ? "saved" : ""}`}
+                    type="button"
+                    onClick={() => void toggleWatchlist()}
+                    disabled={watchlistBusy || user === undefined}
+                  >
+                    {!user ? "登录后加入自选" : watchlist.includes(selectedCoin.id) ? "★ 已加入自选" : "☆ 加入自选"}
+                  </button>
+                )}
+                {selectedId !== "gold" && selectedCoin && (
+                  <button type="button" className="watch-button create-alert" onClick={startAlert}
+                    disabled={user === undefined || alertsBusy} aria-label={`设置 ${selectedCoin.symbol} 预警`}>
+                    设置预警
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="current-quote">
+              <strong>{displayedPanelPrice !== undefined ? priceCurrency.format(displayedPanelPrice) : "—"}</strong>
+              <span>{selectedChartQuote
+                ? `${selectedChartQuote.displaySymbol} · ${chartLabel}`
+                : selectedId === "gold" ? (selectedCoin ? "XAU/USD 当前参考价" : "XAU/USD 参考价暂缺")
+                : selectedCoin ? `${selectedCoin.symbol} / USD${selectedCoin.is_stale ? " · 历史快照" : ""}` : "暂无报价"}</span>
+            </div>
+          </div>
+          {watchlistError && <p className="feed-warning" role="alert">{watchlistError}</p>}
+          <ChartErrorBoundary resetKey={selectedId}>
+            {selectedId === "gold" ? (
+              <GoldChart onLatestQuoteChange={setChartQuote} />
+            ) : (
+              <CandlestickChart
+                assetId={selectedId}
+                symbol={selectedAsset.symbol}
+                onLatestQuoteChange={setChartQuote}
+              />
+            )}
+          </ChartErrorBoundary>
+        </div>
+        <RiskPanel risk={risk.data} loading={risk.pending} failed={risk.failed}
+          onRetry={risk.retry} unavailable={selectedId === "gold"} />
+      </section>
+
+      <DerivativesPanel
+        snapshot={risk.data?.market_context ?? null}
+        stale={risk.failed}
+        liquidation={liquidationStats}
+        unavailable={selectedId === "gold"}
+      />
+
+      <NewsPanel key={selectedId} symbol={selectedAsset.symbol} news={news.data} loading={news.pending} failed={news.failed} onRetry={news.retry} />
+
+      <AlertCenter
+        key={user === null ? "guest" : "session"}
+        coinId={draftCoin}
+        onChangeCoin={(id) => {
+          setDraftCoin(id);
+          setSelectedId(id);
+        }}
+        markets={marketError ? [] : markets}
+        risk={risk.failed ? null : risk.data}
+        onViewAsset={(id) => {
+          setSelectedId(id);
+          document.getElementById("chart")?.scrollIntoView();
+        }}
+        authenticated={Boolean(user)}
+        loading={alertsLoading || user === undefined}
+        rules={alertRules}
+        events={alertEvents}
+        busy={alertsBusy}
+        feedback={alertFeedback}
+        onCreate={createRule}
+        onSetEnabled={toggleRule}
+        onDelete={deleteRule}
+        onAcknowledge={acknowledgeEvent}
+        onEvaluate={checkAlerts}
+      />
+
+      {error && (
+        <section className="error-banner" role="alert">
+          <div><strong>操作未完成</strong><span>{error}</span></div>
+          <button type="button" onClick={() => setError(null)}>关闭</button>
+        </section>
+      )}
       <AccountPanel
         user={user}
         settings={notificationSettings}
@@ -593,101 +767,9 @@ export default function Home() {
         onSendTestEmail={testEmailNotification}
       />
 
-      {error ? (
-        <section className="error-banner" role="alert">
-          <div><strong>数据暂时无法更新</strong><span>{error}</span></div>
-          <button type="button" onClick={() => void loadMarkets()}>重新加载</button>
-        </section>
-      ) : null}
-
-      {activeAlerts.length > 0 ? (
-        <section className={`alert-banner ${activeAlerts[0].severity}`} role="alert">
-          <div>
-            <span>{activeAlerts.length} 条风险事件待确认</span>
-            <strong>{activeAlerts[0].title}</strong>
-            <p>{activeAlerts[0].message}</p>
-          </div>
-          <a href="#alerts">查看预警中心</a>
-        </section>
-      ) : null}
-
-      <section className="market-grid" aria-label="核心资产行情">
-        {loadingMarkets && markets.length === 0
-          ? [0, 1, 2, 3].map((item) => <div className="market-card skeleton-card" key={item} />)
-          : markets.map((coin) => (
-              <MarketCard
-                key={coin.id}
-                coin={coin}
-                active={coin.id === selectedId}
-                onSelect={setSelectedId}
-              />
-            ))}
-      </section>
-
-      <section className="dashboard-grid">
-        <div className="panel chart-panel">
-          <div className="panel-header">
-            <div>
-              <span className="panel-eyebrow">MULTI-TIMEFRAME CANDLESTICK</span>
-              <h2>{selectedId === "gold" ? "黄金 K线图" : `${selectedCoin?.name ?? "市场"} K线图`}</h2>
-            </div>
-            {selectedCoin && displayedPanelPrice !== undefined ? (
-              <div className="current-quote">
-                <strong>{priceCurrency.format(displayedPanelPrice)}</strong>
-                <span>{selectedChartQuote
-                  ? `${selectedChartQuote.displaySymbol} K线最新价${selectedChartQuote.isProxy ? "（实时代理）" : "（延迟历史）"}`
-                  : selectedId === "gold" ? "XAU/USD 当前参考价" : `${selectedCoin.symbol} / USD`}</span>
-                <button
-                  className={`watch-button ${watchlist.includes(selectedCoin.id) ? "saved" : ""}`}
-                  type="button"
-                  onClick={() => void toggleWatchlist()}
-                  disabled={watchlistBusy}
-                >
-                  {!user ? "登录后加入自选" : watchlist.includes(selectedCoin.id) ? "★ 已加入自选" : "☆ 加入自选"}
-                </button>
-              </div>
-            ) : null}
-          </div>
-          <ChartErrorBoundary resetKey={selectedId}>
-            {selectedId === "gold" ? (
-              <GoldChart onLatestQuoteChange={setChartQuote} />
-            ) : (
-              <CandlestickChart
-                assetId={selectedId}
-                symbol={selectedCoin?.symbol ?? "Asset"}
-                onLatestQuoteChange={setChartQuote}
-              />
-            )}
-          </ChartErrorBoundary>
-        </div>
-        <RiskPanel risk={risk} loading={loadingDetail} unavailable={selectedId === "gold"} />
-      </section>
-
-      <DerivativesPanel
-        snapshot={risk?.market_context ?? null}
-        liquidation={liquidationStats}
-        unavailable={selectedId === "gold"}
-      />
-
-      <AlertCenter
-        authenticated={Boolean(user)}
-        loading={alertsLoading || user === undefined}
-        rules={alertRules}
-        events={alertEvents}
-        busy={alertsBusy}
-        feedback={alertFeedback}
-        onCreate={createRule}
-        onSetEnabled={toggleRule}
-        onDelete={deleteRule}
-        onAcknowledge={acknowledgeEvent}
-        onEvaluate={checkAlerts}
-      />
-
-      <NewsPanel news={news} loading={loadingDetail} />
-
       <section className="methodology">
         <p className="kicker">HOW THE SCORE WORKS</p>
-        <h2>风险评分不是黑箱</h2>
+        <h2>风险分由哪些指标组成？</h2>
         <div className="method-grid">
           <article><span>01</span><h3>价格波动</h3><p>衡量日收益率离散程度，识别市场是否进入不稳定阶段。</p></article>
           <article><span>02</span><h3>最大回撤</h3><p>计算观察期内从高点到低点的最大跌幅，反映下行风险。</p></article>
@@ -700,6 +782,7 @@ export default function Home() {
 
       <footer>
         <div><strong>ChainScope</strong><span>Web3智能市场分析与风险预警平台</span></div>
+        <a className="github-link" href="https://github.com/letter9394/ChainScope" target="_blank" rel="noreferrer">GitHub ↗</a>
         <p>仅用于学习和市场研究，不构成投资建议。</p>
       </footer>
     </main>
