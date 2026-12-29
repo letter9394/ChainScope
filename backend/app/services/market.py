@@ -145,6 +145,28 @@ class CoinGeckoClient:
                         break
         raise MarketDataError("Binance market endpoints are temporarily unavailable") from last_error
 
+    async def _kraken_result(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+        cooldown = self._key("kraken:cooldown")
+        if cache.get(cooldown):
+            raise MarketDataError("Kraken market data is rate limited")
+        try:
+            timeout = min(4.0, self.settings.request_timeout_seconds)
+            async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(f"https://api.kraken.com/0/public/{endpoint}", params=params)
+                if response.status_code == 429:
+                    cache.set(cooldown, True, 120)
+                response.raise_for_status()
+                payload = response.json()
+            if not isinstance(payload, dict) or payload.get("error"):
+                if "rate limit" in str(payload).lower():
+                    cache.set(cooldown, True, 120)
+                raise ValueError("Kraken feed error")
+            if not isinstance(payload.get("result"), dict):
+                raise ValueError("Invalid Kraken response")
+            return payload["result"]
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise MarketDataError("Kraken market data is temporarily unavailable") from exc
+
     async def _get_kraken(self, asset_id: str, interval: str) -> list[list[Any]]:
         # Different quote currency and timestamp units. Never splice these bars into a USDT series.
         pair, result_key = KRAKEN_PAIRS[asset_id]
@@ -154,25 +176,9 @@ class CoinGeckoClient:
             return cached
 
         async def fetch() -> list[list[Any]]:
-            cooldown = self._key("kraken:cooldown")
-            if cache.get(cooldown):
-                raise MarketDataError("Kraken market data is rate limited")
+            result = await self._kraken_result("OHLC", {"pair": pair, "interval": KRAKEN_MINUTES[interval]})
             try:
-                timeout = min(4.0, self.settings.request_timeout_seconds)
-                async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.get(
-                        "https://api.kraken.com/0/public/OHLC",
-                        params={"pair": pair, "interval": KRAKEN_MINUTES[interval]},
-                    )
-                    if response.status_code == 429:
-                        cache.set(cooldown, True, 120)
-                    response.raise_for_status()
-                    payload = response.json()
-                if not isinstance(payload, dict) or payload.get("error"):
-                    if "rate limit" in str(payload).lower():
-                        cache.set(cooldown, True, 120)
-                    raise ValueError("Kraken feed error")
-                rows = payload["result"][result_key]
+                rows = result[result_key]
                 if not isinstance(rows, list) or len(rows) < 2:
                     raise ValueError("Insufficient candles")
                 previous = 0
@@ -267,17 +273,18 @@ class CoinGeckoClient:
         if cached is not None:
             return cached
 
-        try:
-            markets = await self._get_coingecko_markets()
-        except (TimeoutError, MarketDataError, KeyError, TypeError, ValueError, OverflowError):
+        for provider in (self._get_coingecko_markets, self._get_binance_markets, self._get_kraken_markets):
             try:
-                markets = await self._get_binance_markets()
-            except (TimeoutError, MarketDataError):
-                last_good = cache.get(self._key("markets:usd:last-good"))
-                if last_good is None:
-                    raise
-                # Never extend the lifetime of an emergency snapshot or mutate cached objects.
-                return [market.model_copy(update={"is_stale": True}) for market in last_good]
+                markets = await provider()
+                break
+            except (TimeoutError, MarketDataError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+                continue
+        else:
+            last_good = cache.get(self._key("markets:usd:last-good"))
+            if last_good is None:
+                raise MarketDataError("Market data providers are temporarily unavailable")
+            # Never extend the lifetime of an emergency snapshot or mutate cached objects.
+            return [market.model_copy(update={"is_stale": True}) for market in last_good]
         cache.set(cache_key, markets, self.settings.market_cache_seconds)
         cache.set(self._key("markets:usd:last-good"), markets, 3_600)
         return markets
@@ -361,6 +368,24 @@ class CoinGeckoClient:
 
         order = {coin_id: index for index, coin_id in enumerate(SUPPORTED_COINS)}
         markets.sort(key=lambda market: order[market.id])
+        return markets
+
+    async def _get_kraken_markets(self) -> list[MarketCoin]:
+        pairs = ",".join(KRAKEN_PAIRS[coin_id][0] for coin_id in SUPPORTED_COINS)
+        # Anchor the snapshot before the request so newer live ticks still take precedence.
+        requested = datetime.now(UTC).isoformat()
+        result = await self._kraken_result("Ticker", {"pair": pairs})
+        markets = []
+        for coin_id, symbol in SUPPORTED_COINS.items():
+            ticker = result[KRAKEN_PAIRS[coin_id][1]]
+            if not isinstance(ticker, dict) or not isinstance(ticker.get("c"), list) or not ticker["c"]:
+                raise MarketDataError("Invalid Kraken quote")
+            name, image = FALLBACK_COIN_METADATA[coin_id]
+            # Kraken's opening price is midnight UTC, not the start of a rolling 24h period.
+            markets.append(MarketCoin(
+                id=coin_id, symbol=symbol, name=name, image=image,
+                current_price=float(ticker["c"][0]), last_updated=requested,
+            ))
         return markets
 
     async def _get_gold_market(self) -> MarketCoin | None:

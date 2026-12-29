@@ -69,12 +69,55 @@ async def test_emergency_snapshot_is_marked_stale_and_not_recached(monkeypatch: 
 
     monkeypatch.setattr(client, "_get", malformed)
     monkeypatch.setattr(client, "_get_binance_markets", unavailable)
+    monkeypatch.setattr(client, "_get_kraken_markets", unavailable)
     result = await client._get_crypto_markets()
     assert result[0].is_stale and not cached.is_stale
     assert cache.get(client._key("markets:usd:crypto")) is None
     cache.clear()
     with pytest.raises(MarketDataError):
         await client._get_crypto_markets()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("last_price", ["101.25", "NaN", "-1", None])
+async def test_kraken_snapshot_supports_gold_and_never_invents_a_daily_change(
+    monkeypatch: pytest.MonkeyPatch, last_price: str | None,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    requests = []
+
+    async def unavailable():
+        raise MarketDataError("offline")
+
+    async def gold():
+        return MarketCoin(id="gold", name="Gold Spot", symbol="XAU", current_price=3000)
+
+    async def response(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.params["pair"])
+        assert request.url.path == "/0/public/Ticker"
+        return httpx.Response(200, json={"error": [], "result": {
+            "SOLUSD": {"c": [last_price, "1"], "o": "90"},
+            "XXBTZUSD": {"c": ["50000", "1"], "o": "47500"},
+            "XETHZUSD": {"c": ["1600", "1"], "o": "1520"},
+        }})
+
+    monkeypatch.setattr(client, "_get_coingecko_markets", unavailable)
+    monkeypatch.setattr(client, "_get_binance_markets", unavailable)
+    monkeypatch.setattr(client, "_get_gold_market", gold)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(response), **kw))
+    if last_price == "101.25":
+        result = await client.get_markets()
+        assert [coin.symbol for coin in result] == ["BTC", "ETH", "SOL", "XAU"]
+        assert [coin.current_price for coin in result] == [50000, 1600, 101.25, 3000]
+        assert all(coin.price_change_percentage_24h is None for coin in result)
+        assert await client.get_markets() == result
+    else:
+        with pytest.raises(MarketDataError):
+            await client.get_markets()
+    assert requests == ["XBTUSD,ETHUSD,SOLUSD"]
+    cache.clear()
 
 
 @pytest.mark.anyio
