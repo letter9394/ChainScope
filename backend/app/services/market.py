@@ -433,7 +433,12 @@ class CoinGeckoClient:
         # longer ranges. Binance daily candles are paginated below, so multi-year
         # backtests do not silently collapse to a one-year sample.
         if days > 365:
-            return await self._get_binance_history(coin_id, days)
+            try:
+                return await self._get_binance_history(coin_id, days)
+            except MarketDataError:
+                history = await self._get_bitstamp_history(coin_id, days)
+                cache.set(cache_key, history, self.settings.history_cache_seconds)
+                return history
 
         try:
             payload = await asyncio.wait_for(
@@ -472,6 +477,45 @@ class CoinGeckoClient:
                 ]
 
         cache.set(cache_key, history, self.settings.history_cache_seconds)
+        return history
+
+    async def _get_bitstamp_history(self, coin_id: str, days: int) -> list[HistoryPoint]:
+        """Load complete USD daily bars for multi-year backtests, without mixing venues."""
+        symbol = SUPPORTED_COINS[coin_id]
+        url = f"https://www.bitstamp.net/api/v2/ohlc/{symbol.lower()}usd/"
+        day = 86_400
+        today = int(datetime.now(UTC).timestamp()) // day * day
+        history: list[HistoryPoint] = []
+        try:
+            async with asyncio.timeout(15), httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+                while len(history) < days:
+                    size = min(1_000, days - len(history))
+                    params = {"step": day, "limit": size}
+                    if history:
+                        params["end"] = history[0].timestamp // 1000 - 1
+                    else:
+                        params["exclude_current_candle"] = "true"
+                    response = await client.get(url, params=params)
+                    response.raise_for_status()
+                    data = response.json()["data"]
+                    rows = data["ohlc"]
+                    if data["pair"] != f"{symbol}/USD" or not isinstance(rows, list) or len(rows) != size:
+                        raise ValueError("Incomplete daily data or unexpected pair")
+                    batch = []
+                    for row in rows:
+                        timestamp = int(row["timestamp"])
+                        close, volume = float(row["close"]), float(row["volume"])
+                        if timestamp % day or close <= 0 or volume < 0 or not math.isfinite(close * volume):
+                            raise ValueError("Invalid daily data")
+                        # Bitstamp gives base units. Approximate USD turnover at the daily close.
+                        batch.append(HistoryPoint(timestamp=timestamp * 1000, price=close, volume=volume * close))
+                    history = batch + history
+            if history[-1].timestamp != (today - day) * 1000 or any(
+                b.timestamp - a.timestamp != day * 1000 for a, b in zip(history, history[1:])
+            ):
+                raise ValueError("Outdated or discontinuous backtest history")
+        except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise MarketDataError("Complete long-term historical data is temporarily unavailable") from exc
         return history
 
     async def _get_binance_history(self, coin_id: str, days: int) -> list[HistoryPoint]:

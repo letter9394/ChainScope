@@ -635,6 +635,7 @@ async def test_kraken_history_uses_only_completed_daily_candles_and_quote_turnov
     monkeypatch.setattr(client, "_get", unavailable)
     monkeypatch.setattr(client, "_get_binance", unavailable)
     monkeypatch.setattr(client, "_get_kraken", kraken)
+    monkeypatch.setattr(client, "_get_bitstamp_history", unavailable)
     if days > 365:
         with pytest.raises(MarketDataError):
             await client.get_history("bitcoin", days)
@@ -647,4 +648,56 @@ async def test_kraken_history_uses_only_completed_daily_candles_and_quote_turnov
         HistoryPoint(timestamp=row[0] * 1_000, price=float(row[4]), volume=float(row[5]) * float(row[6]))
         for row in rows[-days - 1:-1]
     ]
+    cache.clear()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("issue", ["none", "gap", "short", "wrong_pair", "stale", "nan"])
+async def test_multi_year_fallback_requires_complete_consistent_daily_bars(
+    monkeypatch: pytest.MonkeyPatch, issue: str,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    day = 86_400
+    today = int(datetime.now(UTC).timestamp()) // day * day
+    sizes = []
+
+    async def unavailable(*args, **kwargs):
+        raise MarketDataError("unavailable")
+
+    async def response(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.bitstamp.net" and request.url.path.endswith("/solusd/")
+        params = request.url.params
+        size = int(params["limit"])
+        if not sizes:
+            assert params["exclude_current_candle"] == "true"
+            end = today - (day if issue == "stale" else 0)
+        else:
+            end = int(params["end"]) + 1
+        sizes.append(size)
+        rows = [{"timestamp": str(end - i * day), "close": "100", "volume": "1.5"}
+                for i in range(size, 0, -1)]
+        if issue == "gap":
+            rows[2]["timestamp"] = rows[1]["timestamp"]
+        if issue == "short":
+            rows.pop()
+        if issue == "nan":
+            rows[0]["volume"] = "NaN"
+        pair = "BTC/USD" if issue == "wrong_pair" else "SOL/USD"
+        return httpx.Response(200, json={"data": {"pair": pair, "ohlc": rows}})
+
+    monkeypatch.setattr(client, "_get_binance_history", unavailable)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(response), **kw))
+    if issue == "none":
+        history = await client.get_history("solana", 1095)
+        assert len(history) == 1095
+        assert history[0].timestamp == (today - 1095 * day) * 1000
+        assert history[-1].volume == 150
+        assert await client.get_history("solana", 1095) == history
+        assert sizes == [1000, 95]
+    else:
+        with pytest.raises(MarketDataError):
+            await client.get_history("solana", 1095)
+        assert cache.get(client._key("history:solana:1095")) is None
     cache.clear()

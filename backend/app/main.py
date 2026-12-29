@@ -435,7 +435,7 @@ async def health(
         uptime_seconds=round(monotonic() - PROCESS_STARTED_MONOTONIC, 2),
         version=(os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "local")[:12],
         environment=settings.chain_scope_env,
-        market_provider="Binance Spot/Futures/Klines + CoinGecko + Gold API + Alternative.me",
+        market_provider="Binance Spot/Futures/Klines + CoinGecko + Kraken + Bitstamp + Gold API + Alternative.me",
         database="postgresql" if settings.resolved_database_url.startswith("postgresql") else "sqlite",
         background_alerts=settings.background_alerts_enabled and not settings.migration_read_only,
         checks={
