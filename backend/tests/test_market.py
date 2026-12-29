@@ -13,6 +13,14 @@ from app.services.market import (
 )
 
 
+@pytest.fixture(autouse=True)
+def block_upstream_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def unexpected_request(self, request):
+        pytest.fail(f"Unmocked market data request to {request.url.host}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unexpected_request)
+
+
 @pytest.mark.anyio
 async def test_market_snapshot_falls_back_when_coingecko_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
@@ -324,6 +332,11 @@ async def test_backup_candles_keep_original_timestamp_and_expose_staleness(
             {"t": 1_700_000_060_000, "o": 103, "h": 106, "l": 101, "c": 104},
         ]}
 
+    async def kraken(asset_id, interval):
+        assert failed
+        raise MarketDataError("Kraken offline")
+
+    monkeypatch.setattr(client, "_get_kraken", kraken)
     monkeypatch.setattr(client, "_get_binance", binance)
     monkeypatch.setattr(client, "_get_massive", massive)
     original = await client.get_candles(asset_id, "1m", 2)
@@ -465,4 +478,130 @@ async def test_candle_fetch_survives_one_cancelled_reader_and_separates_other_co
     await CoinGeckoClient(custom).get_candles("bitcoin", "1m", 2)
     await CoinGeckoClient(settings).get_candles("bitcoin", "5m", 2)
     assert calls == ["1m", "1m", "5m"]
+    cache.clear()
+
+
+def _kraken_rows(count: int, seconds: int) -> list[list[object]]:
+    latest = int(datetime.now(UTC).timestamp()) // seconds * seconds
+    return [
+        [latest - (count - 1 - i) * seconds, str(100 + i), str(105 + i), str(99 + i),
+         str(102.25 + i), str(101.75 + i), "2.5", 7]
+        for i in range(count)
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["multiple_pairs", "wrong_pair", "api_error"])
+async def test_kraken_ohlc_selects_the_requested_pair(
+    monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    cache.clear()
+    rows = _kraken_rows(3, 900)
+    wrong_rows = _kraken_rows(2, 900)
+    wrong_rows[0][4] = "103.5"
+
+    async def response(request: httpx.Request) -> httpx.Response:
+        result = {"XETHZUSD": wrong_rows, "last": rows[-1][0]}
+        if scenario != "wrong_pair":
+            result["XXBTZUSD"] = rows
+        errors = ["EQuery:Unknown asset pair"] if scenario == "api_error" else []
+        return httpx.Response(200, json={"error": errors, "result": result})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(response), **kw))
+    client = CoinGeckoClient(Settings())
+    if scenario == "multiple_pairs":
+        assert await client._get_kraken("bitcoin", "15m") == rows
+    else:
+        with pytest.raises(MarketDataError):
+            await client._get_kraken("bitcoin", "15m")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asset,symbol", [
+    ("bitcoin", "BTC"), ("ethereum", "ETH"), ("solana", "SOL"), ("gold", "PAXG"),
+])
+async def test_live_kraken_candles_precede_stale_cache_and_keep_usd_units(
+    monkeypatch: pytest.MonkeyPatch, asset: str, symbol: str,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings(
+        massive_api_key=None, candle_cache_seconds=0, gold_candle_cache_seconds=0,
+    ))
+    rows = _kraken_rows(721, 60)
+    calls = []
+    stage = "initial"
+
+    async def binance(path, params):
+        calls.append("binance")
+        if stage == "initial":
+            return [[1_700_000_000_000, 100, 105, 98, 103, 42],
+                    [1_700_000_060_000, 103, 106, 101, 104, 51]], "test"
+        if asset == "ethereum":
+            return [[1_700_000_000_000, "bad", 105, 98, 103, 42]], "test"
+        raise MarketDataError("Binance unavailable")
+
+    async def kraken(asset_id, interval):
+        calls.append("kraken")
+        assert (asset_id, interval) == (asset, "1m")
+        if stage == "offline":
+            raise MarketDataError("Kraken unavailable")
+        return rows
+
+    monkeypatch.setattr(client, "_get_binance", binance)
+    monkeypatch.setattr(client, "_get_kraken", kraken)
+    first = await client.get_candles(asset, "1m", 2)
+    assert first.provider == "Binance Spot" and calls == ["binance"]
+    stage = "fallback"
+    second = await client.get_candles(asset, "1m", 2)
+    assert calls == ["binance", "binance", "kraken"]
+    assert second.provider == "Kraken Spot" and not second.is_stale
+    assert second.symbol == f"{symbol}USD"
+    assert second.display_symbol == f"{symbol}/USD"
+    assert second.is_proxy == (asset == "gold")
+    if asset == "gold":
+        assert "PAXG/USD" in (second.proxy_notice or "")
+    assert [point.time for point in second.candles] == [row[0] for row in rows[-2:]]
+    latest = second.candles[-1]
+    assert (latest.open, latest.high, latest.low, latest.close) == tuple(map(float, rows[-1][1:5]))
+    assert latest.volume == 2.5
+    stage = "offline"
+    backup = await client.get_candles(asset, "1m", 2)
+    assert backup.is_stale and backup.provider == second.provider
+    assert backup.updated_at == second.updated_at and backup.candles == second.candles
+    cache.clear()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("days", [30, 365, 366])
+async def test_kraken_history_uses_only_completed_daily_candles_and_quote_turnover(
+    monkeypatch: pytest.MonkeyPatch, days: int,
+) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    rows = _kraken_rows(721, 86_400)
+    calls = []
+
+    async def unavailable(*args, **kwargs):
+        raise MarketDataError("offline")
+
+    async def kraken(asset_id, interval):
+        calls.append((asset_id, interval))
+        return rows
+
+    monkeypatch.setattr(client, "_get", unavailable)
+    monkeypatch.setattr(client, "_get_binance", unavailable)
+    monkeypatch.setattr(client, "_get_kraken", kraken)
+    if days > 365:
+        with pytest.raises(MarketDataError):
+            await client.get_history("bitcoin", days)
+        assert calls == []
+        return
+
+    history = await client.get_history("bitcoin", days)
+    assert calls == [("bitcoin", "1d")]
+    assert history == [
+        HistoryPoint(timestamp=row[0] * 1_000, price=float(row[4]), volume=float(row[5]) * float(row[6]))
+        for row in rows[-days - 1:-1]
+    ]
     cache.clear()

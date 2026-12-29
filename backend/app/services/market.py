@@ -29,6 +29,16 @@ CANDLE_BINANCE_SYMBOLS: dict[str, str] = {
     "gold": "PAXGUSDT",
 }
 CANDLE_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"})
+KRAKEN_PAIRS = {
+    "bitcoin": ("XBTUSD", "XXBTZUSD"),
+    "ethereum": ("ETHUSD", "XETHZUSD"),
+    "solana": ("SOLUSD", "SOLUSD"),
+    "gold": ("PAXGUSD", "PAXGUSD"),
+}
+KRAKEN_MINUTES = {
+    "1m": 1, "5m": 5, "15m": 15, "30m": 30,
+    "1h": 60, "4h": 240, "1d": 1440, "1w": 10080,
+}
 MASSIVE_INTERVALS: dict[str, tuple[int, str, int]] = {
     "1m": (1, "minute", 3),
     "5m": (5, "minute", 7),
@@ -92,6 +102,9 @@ class CoinGeckoClient:
 
     async def _get_binance(self, path: str, params: dict[str, Any]) -> tuple[Any, str]:
         last_error: Exception | None = None
+        cooldown = self._key("binance:cooldown")
+        if cache.get(cooldown):
+            raise MarketDataError("Binance market data is rate limited")
         urls = self._binance_base_urls()
         preference = self._key("binance:preferred")
         preferred = cache.get(preference)
@@ -127,8 +140,59 @@ class CoinGeckoClient:
                 except (TimeoutError, httpx.HTTPError, ValueError) as exc:
                     last_error = exc
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {418, 429}:
+                        retry = exc.response.headers.get("Retry-After", "")
+                        cache.set(cooldown, True, int(retry) if retry.isdigit() and len(retry) < 10 else 120)
                         break
         raise MarketDataError("Binance market endpoints are temporarily unavailable") from last_error
+
+    async def _get_kraken(self, asset_id: str, interval: str) -> list[list[Any]]:
+        # Different quote currency and timestamp units. Never splice these bars into a USDT series.
+        pair, result_key = KRAKEN_PAIRS[asset_id]
+        key = self._key(f"kraken:{pair}:{interval}")
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        async def fetch() -> list[list[Any]]:
+            cooldown = self._key("kraken:cooldown")
+            if cache.get(cooldown):
+                raise MarketDataError("Kraken market data is rate limited")
+            try:
+                timeout = min(4.0, self.settings.request_timeout_seconds)
+                async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.get(
+                        "https://api.kraken.com/0/public/OHLC",
+                        params={"pair": pair, "interval": KRAKEN_MINUTES[interval]},
+                    )
+                    if response.status_code == 429:
+                        cache.set(cooldown, True, 120)
+                    response.raise_for_status()
+                    payload = response.json()
+                if not isinstance(payload, dict) or payload.get("error"):
+                    if "rate limit" in str(payload).lower():
+                        cache.set(cooldown, True, 120)
+                    raise ValueError("Kraken feed error")
+                rows = payload["result"][result_key]
+                if not isinstance(rows, list) or len(rows) < 2:
+                    raise ValueError("Insufficient candles")
+                previous = 0
+                for row in rows:
+                    if not isinstance(row, list) or len(row) < 8:
+                        raise ValueError("Invalid candle")
+                    timestamp = int(row[0])
+                    op, high, low, close, vwap, volume = map(float, row[1:7])
+                    if (timestamp <= previous or not all(math.isfinite(v) for v in (op, high, low, close, vwap, volume))
+                            or not 0 < low <= min(op, close) <= max(op, close) <= high
+                            or volume < 0 or vwap < 0 or not math.isfinite(volume * vwap)):
+                        raise ValueError("Invalid price, time or volume")
+                    previous = timestamp
+            except (httpx.HTTPError, TimeoutError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise MarketDataError("Kraken market data is temporarily unavailable") from exc
+            # The public endpoint returns a complete window even for a two-bar refresh.
+            cache.set(key, rows, 10)
+            return rows
+
+        return await shared_read(key, fetch)
 
     async def _get_massive(self, path: str, params: dict[str, Any]) -> Any:
         try:
@@ -367,9 +431,20 @@ class CoinGeckoClient:
                 if isinstance(item, list) and len(item) >= 2
             ]
         except (TimeoutError, MarketDataError, IndexError, KeyError, TypeError, ValueError, OverflowError):
-            return await self._get_binance_history(coin_id, days)
+            history = []
         if len(history) < 2:
-            return await self._get_binance_history(coin_id, days)
+            try:
+                return await self._get_binance_history(coin_id, days)
+            except MarketDataError:
+                rows = await self._get_kraken(coin_id, "1d")
+                # Exclude today's unfinished session from the daily volume comparison.
+                if len(rows) < days + 1:
+                    raise MarketDataError("Insufficient completed daily candles")
+                history = [
+                    HistoryPoint(timestamp=int(row[0]) * 1000, price=float(row[4]),
+                                 volume=float(row[5]) * float(row[6]))
+                    for row in rows[-days - 1:-1]
+                ]
 
         cache.set(cache_key, history, self.settings.history_cache_seconds)
         return history
@@ -475,27 +550,40 @@ class CoinGeckoClient:
             candles = parse_binance_candles(payload)
             if len(candles) < 2:
                 raise ValueError("Incomplete candle response")
-        except (MarketDataError, TypeError, ValueError) as exc:
-            last_good = cache.get(f"{cache_key}:last-good")
-            if last_good is not None:
-                return last_good.model_copy(update={"is_stale": True})
-            raise MarketDataError("Binance candle data is temporarily unavailable") from exc
+            provider = "Binance.US Spot" if "binance.us" in binance_base_url else "Binance Spot"
+            display_symbol = symbol.replace("USDT", "/USDT")
+        except (MarketDataError, TypeError, ValueError, OverflowError):
+            try:
+                rows = await self._get_kraken(asset_id, interval)
+                candles = [
+                    CandlePoint(time=int(row[0]), open=float(row[1]), high=float(row[2]),
+                                low=float(row[3]), close=float(row[4]), volume=float(row[6]))
+                    for row in rows[-limit:]
+                ]
+                base_symbol = "PAXG" if asset_id == "gold" else SUPPORTED_COINS[asset_id]
+                symbol, display_symbol = f"{base_symbol}USD", f"{base_symbol}/USD"
+                provider = "Kraken Spot"
+            except (MarketDataError, IndexError, TypeError, ValueError, OverflowError) as exc:
+                last_good = cache.get(f"{cache_key}:last-good")
+                if last_good is not None:
+                    return last_good.model_copy(update={"is_stale": True})
+                raise MarketDataError("K 线数据源暂时不可用") from exc
 
         is_proxy = asset_id == "gold"
         series = CandleSeries(
             asset_id=asset_id,
             symbol=symbol,
-            display_symbol="PAXG/USDT" if is_proxy else symbol.replace("USDT", "/USDT"),
+            display_symbol=display_symbol,
             interval=interval,
-            provider="Binance.US Spot" if "binance.us" in binance_base_url else "Binance Spot",
+            provider=provider,
             is_proxy=is_proxy,
             proxy_notice=(
                 (
                     f"Massive XAU/USD 暂不可用（{massive_failure_reason}），已自动降级为 "
-                    "PAXG/USDT 黄金代币行情；它不等同于现货 XAU/USD。"
+                    f"{display_symbol} 黄金代币行情；它不等同于现货 XAU/USD。"
                 )
                 if massive_failure_reason else
-                "当前 K 线使用 PAXG/USDT 黄金代币行情作为 XAU 走势代理，不等同于现货 XAU/USD。"
+                f"当前 K 线使用 {display_symbol} 黄金代币行情作为 XAU 走势代理，不等同于现货 XAU/USD。"
                 if is_proxy else None
             ),
             updated_at=datetime.now(UTC).isoformat(),
