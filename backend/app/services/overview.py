@@ -1,4 +1,4 @@
-"""On-demand, single-source USD snapshots for the public heatmap and rankings."""
+"""Multi-period USD changes for the three crypto assets. Spot XAU comes from /api/markets."""
 
 import asyncio
 import math
@@ -15,7 +15,7 @@ from app.services.cache import cache, shared_read
 
 router = APIRouter()
 _LORE_URL = "https://api.coinlore.net/api/v2/ticker/"
-_MIN_ASSETS = 15
+_MIN_ASSETS = 2
 _FRESH_SECONDS = 120
 _MAX_AGE = timedelta(minutes=15)
 _BACKUP_SECONDS = 3600
@@ -33,27 +33,6 @@ _COINS = {
     "bitcoin": _Coin("BTC", "Bitcoin", "主流", "90"),
     "ethereum": _Coin("ETH", "Ethereum", "主流", "80"),
     "solana": _Coin("SOL", "Solana", "公链", "48543"),
-    "binancecoin": _Coin("BNB", "BNB", "主流", "2710"),
-    "ripple": _Coin("XRP", "XRP", "主流", "58"),
-    "bitcoin-cash": _Coin("BCH", "Bitcoin Cash", "主流", "2321"),
-    "litecoin": _Coin("LTC", "Litecoin", "主流", "1"),
-    "cardano": _Coin("ADA", "Cardano", "公链", "257"),
-    "avalanche-2": _Coin("AVAX", "Avalanche", "公链", "44883"),
-    "polkadot": _Coin("DOT", "Polkadot", "公链", "45219"),
-    "sui": _Coin("SUI", "Sui", "公链", "93845"),
-    "near": _Coin("NEAR", "NEAR Protocol", "公链", "48563"),
-    "tron": _Coin("TRX", "TRON", "公链", "2713"),
-    "chainlink": _Coin("LINK", "Chainlink", "DeFi", "2751"),
-    "uniswap": _Coin("UNI", "Uniswap", "DeFi", "47305"),
-    "aave": _Coin("AAVE", "Aave", "DeFi", "46018"),
-    "hyperliquid": _Coin("HYPE", "Hyperliquid", "DeFi", "148109"),
-    "ondo-finance": _Coin("ONDO", "Ondo", "DeFi", "121611"),
-    "bittensor": _Coin("TAO", "Bittensor", "AI", "121619"),
-    "render-token": _Coin("RENDER", "Render", "AI", "135601"),
-    "fetch-ai": _Coin("FET", "Artificial Superintelligence Alliance", "AI", "33718"),
-    "dogecoin": _Coin("DOGE", "Dogecoin", "Meme", "2"),
-    "shiba-inu": _Coin("SHIB", "Shiba Inu", "Meme", "45088"),
-    "pepe": _Coin("PEPE", "Pepe", "Meme", "93841"),
 }
 
 
@@ -153,7 +132,7 @@ async def _refresh(settings: Settings, key: str) -> MarketOverview | None:
     headers = {"x-cg-demo-api-key": settings.coingecko_demo_api_key} if settings.coingecko_demo_api_key else {}
     sources = (
         ("CoinGecko", gecko, {
-            "vs_currency": "usd", "ids": ",".join(_COINS), "sparkline": "true",
+            "vs_currency": "usd", "ids": ",".join(_COINS), "sparkline": "false",
             "price_change_percentage": "1h,24h,7d",
         }, headers),
         ("CoinLore", _LORE_URL, {"id": ",".join(coin.lore_id for coin in _COINS.values())}, {}),

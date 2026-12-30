@@ -89,7 +89,7 @@ export function useCandleSeries(
     }
 
     async function refresh() {
-      if (stopped) return;
+      if (stopped || pending || document.hidden) return;
       if (!current) setState(null);
       try {
         const result = await load(current ? 2 : HISTORY);
@@ -133,8 +133,14 @@ export function useCandleSeries(
       timer = window.setTimeout(refresh, delay);
     }
 
+    function onVisibility() {
+      window.clearTimeout(timer);
+      if (!document.hidden) void refresh();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
     void refresh();
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       stopped = true;
       pending?.abort();
       window.clearTimeout(timer);

@@ -22,11 +22,13 @@ export const turnover = (v: number | null) => finite(v)
 export const stamp = (iso?: string | null) => iso && Number.isFinite(Date.parse(iso))
   ? new Date(iso).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
 
+const cryptoIds = new Map([["bitcoin","BTC"],["ethereum","ETH"],["solana","SOL"]]);
+
 export function validateOverview(value: Overview): Overview {
   if (!value?.provider || !Number.isFinite(Date.parse(value.updated_at)) || !Array.isArray(value.assets)) throw Error();
   const ids = new Set<string>();
   const assets = value.assets.filter(a => {
-    if (!a?.id || ids.has(a.id) || !a.symbol || !a.name || !a.sector || !finite(a.current_price) || a.current_price <= 0) return false;
+    if (!a?.id || cryptoIds.get(a.id) !== a.symbol || ids.has(a.id) || !a.symbol || !a.name || !a.sector || !finite(a.current_price) || a.current_price <= 0) return false;
     ids.add(a.id);
     return true;
   });

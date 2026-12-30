@@ -5,11 +5,6 @@ const assets: Asset[] = [
   ["bitcoin", "BTC", "Bitcoin", "主流", 60000, 1.99, 4, 1],
   ["ethereum", "ETH", "Ethereum", "主流", 3200, -2, -3.99, 12],
   ["solana", "SOL", "Solana", "主流", 140, 0, 8, -10],
-  ["uniswap", "UNI", "Uniswap", "DeFi", 6, -0.5, -6, 1],
-  ["aave", "AAVE", "Aave", "DeFi", 200, 0.2, 0, 0],
-  ["render", "RENDER", "Render", "AI", 4, 0.1, null, 7],
-  ["dogecoin", "DOGE", "Dogecoin", "Meme", 0.12, 0, 1, -20],
-  ["litecoin", "LTC", "Litecoin", "支付", 75, 0, -0.3, 0],
 ].map(([id, symbol, name, sector, price, hour, day, week], i) => ({
   id: String(id), symbol: String(symbol), name: String(name), sector: String(sector),
   current_price: Number(price), market_cap: (10 - i) * 1e9, total_volume: (i + 1) * 1e8,
@@ -28,7 +23,7 @@ async function openPulse(page: Page, offline = false, url = "/") {
     if (url.pathname === "/api/overview") {
       state.reads++;
       return state.offline ? reply({}, 503) : reply({
-        assets, provider: "CoinGecko", updated_at: now, is_stale: state.stale,
+        assets: [...assets, { ...assets[0], id:"unrelated", symbol:"OTHER", change_24h: 50 }], provider: "CoinGecko", updated_at: now, is_stale: state.stale,
       });
     }
     if (url.pathname === "/api/markets") return reply([
@@ -79,55 +74,41 @@ async function openPulse(page: Page, offline = false, url = "/") {
   const map = page.getByRole("region", { name: "市场热力图" });
   const radar = page.getByRole("region", { name: "异动雷达" });
   const brief = page.getByRole("region", { name: "今日市场简报" });
-  if (!offline) await expect(map.locator(".heat-cell")).toHaveCount(assets.length);
+  if (!offline) await expect(map.locator(".heat-cell")).toHaveCount(4);
   await expect(page.locator(".risk-title")).toContainText(url.includes("asset=ETH") ? "ETH" : "BTC");
   return { state, map, radar, brief };
 }
 
-test("heatmap ranks the filtered period and jumps from a search result to its chart", async ({ page }) => {
+test("shows only the four tracked instruments and never invents a gold return", async ({ page }) => {
   const { map, state } = await openPulse(page);
-  const ranked = map.locator(".ranking b");
   const cells = map.locator(".heat-cell b");
-  await expect(cells.first()).toHaveText("BTC");
-  await expect(ranked).toHaveText(["SOL", "BTC", "DOGE"]);
-  await map.getByLabel("热力图面积").selectOption("total_volume");
-  await expect(cells.first()).toHaveText("LTC");
-  await map.getByRole("button", { name: "跌幅榜" }).click();
-  await expect(ranked).toHaveText(["UNI", "ETH", "LTC"]);
+  await expect(cells).toHaveText(["BTC","ETH","SOL","XAU"]);
+  await expect(map.getByRole("button", { name: /查看 XAU K 线/ })).toContainText("2,900.00");
   await map.getByRole("button", { name: "7d", exact: true }).click();
-  await expect(ranked).toHaveText(["DOGE", "SOL"]);
-  await ranked.first().click();
-  await expect(map.locator(".inspect-head strong")).toHaveText("DOGE");
-  await map.getByRole("button", { name: "DeFi" }).click();
-  await expect(cells).toHaveText(["AAVE", "UNI"]);
-  const search = map.getByRole("searchbox");
-  await search.fill("eth");
-  await expect(map.getByText("没有匹配的币种。", { exact: false })).toBeVisible();
-  await map.getByRole("button", { name: "显示全部" }).click();
-  await search.fill(" eTheReum ");
-  await expect(cells).toHaveText(["ETH"]);
+  await expect(map.locator(".four-change").nth(1)).toContainText("+12.00%");
+  await expect(map.locator(".four-change").last()).toContainText("现货参考价");
   await map.getByRole("button", { name: /查看 ETH K 线/ }).click();
   await expect(page.locator(".chart-panel h2")).toContainText("Ethereum");
   expect(state.reads).toBe(1);
 });
 
-test("guest pins persist across reloads and stay usable without writable local storage", async ({ page }) => {
+test("a pinned instrument moves first and obsolete symbols are ignored", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (!localStorage.getItem("chainscope:public-pins:v1")) localStorage.setItem("chainscope:public-pins:v1", '["old"]');
+  });
   const { map } = await openPulse(page);
-  await map.locator(".heat-cell").filter({ hasText: "UNI" }).click();
-  await map.getByRole("button", { name: "本机关注 UNI" }).click();
+  const pin = map.getByRole("button", { name: "本机关注 SOL" });
+  await pin.click();
   await page.reload();
-  await map.getByRole("button", { name: /本机关注 1/ }).click();
-  await expect(map.locator(".heat-cell b")).toHaveText(["UNI"]);
-  await map.getByRole("button", { name: "本机关注 UNI" }).click();
-  await expect(map.getByText(/点击星标即可/)).toBeVisible();
+  await expect(map.locator(".heat-cell b").first()).toHaveText("SOL");
+  await pin.click();
+  await expect(map.locator(".heat-cell b").first()).toHaveText("BTC");
   await page.addInitScript(() => {
     Storage.prototype.setItem = () => { throw new DOMException("Storage unavailable", "QuotaExceededError"); };
   });
   await page.reload();
-  await map.getByRole("button", { name: "本机关注 BTC" }).click();
+  await pin.click();
   await expect(map.getByText(/当前仅保留本次访问/)).toBeVisible();
-  await map.getByRole("button", { name: /本机关注 1/ }).click();
-  await expect(map.locator(".heat-cell b")).toHaveText(["BTC"]);
 });
 
 test("radar enforces inclusive thresholds, excludes stale prices and resets metrics on asset change", async ({ page }) => {
@@ -135,8 +116,8 @@ test("radar enforces inclusive thresholds, excludes stale prices and resets metr
   const rows = radar.locator(".signal-row");
   const filter = (name: string) => radar.getByRole("button", { name, exact: true }).click();
   await filter("价格");
-  await expect(rows.locator("strong")).toHaveText(["SOL", "UNI", "BTC", "ETH"]);
-  await expect(rows.locator("b")).toHaveText(["+8.00%", "-6.00%", "+4.00%", "-2.00%"]);
+  await expect(rows.locator("strong")).toHaveText(["SOL", "BTC", "ETH"]);
+  await expect(rows.locator("b")).toHaveText(["+8.00%", "+4.00%", "-2.00%"]);
   await radar.getByLabel("价格异动阈值").selectOption("8");
   await expect(rows.locator("strong")).toHaveText(["SOL"]);
   state.stale = true;
@@ -161,11 +142,11 @@ test("overview failures preserve working candles and a failed refresh retires pr
   state.offline = false;
   await map.getByRole("button", { name: "重试热力图" }).click();
   await radar.getByRole("button", { name: "价格", exact: true }).click();
-  await expect(radar.locator(".signal-row")).toHaveCount(4);
+  await expect(radar.locator(".signal-row")).toHaveCount(3);
   state.offline = true;
   await map.getByRole("button", { name: "刷新热力图" }).click();
   await expect(map).toContainText("热力图更新失败");
-  await expect(map.locator(".heat-cell")).toHaveCount(assets.length);
+  await expect(map.locator(".heat-cell")).toHaveCount(4);
   await expect(radar.locator(".signal-row")).toHaveCount(0);
   await expect(page.locator(".ohlc-strip")).toContainText("59999.00");
 });
@@ -173,7 +154,7 @@ test("overview failures preserve working candles and a failed refresh retires pr
 test("brief uses known moves and attributed news while live quotes and candle currencies stay distinct", async ({ page }) => {
   const { brief } = await openPulse(page);
   await brief.getByRole("button", { name: /市场简报/ }).click();
-  await expect(brief).toContainText("3 个上涨，3 个下跌，1 个持平");
+  await expect(brief).toContainText("2 个上涨，1 个下跌，0 个持平");
   await expect(brief).toContainText("首要因素为价格波动（30 分）");
   await expect(brief).toContainText("AI 新闻摘要");
   await expect(brief.getByRole("link", { name: /BTC 市场动态/ })).toHaveAttribute("href", "https://example.com/bitcoin");
@@ -185,6 +166,14 @@ test("brief uses known moves and attributed news while live quotes and candle cu
   await expect(quote).toContainText("BTC/USDT · Binance Spot");
   await expect(quote.locator(".chart-close")).toContainText("BTC/USD 59,999.00");
   await expect(page.locator(".native-chart-meta")).toContainText("Kraken Spot");
+  const follow = page.getByRole("button", { name:"跟随 K 线" });
+  await follow.click();
+  await expect(card.locator(".coin-price")).toContainText("$59,999.00");
+  await expect(quote.locator("strong")).toHaveText("$59,999.00");
+  await expect(quote).toContainText("BTC/USD · Kraken Spot");
+  await expect(quote).toContainText("60,000.00 USDT");
+  await follow.click();
+  await expect(card.locator(".coin-price")).toContainText("60,000.00");
   await page.locator(".market-grid .market-card").filter({ hasText: "ETH" }).click();
   await expect(brief.getByRole("link", { name: /ETH daily update/ })).toBeVisible();
   await expect(brief).not.toContainText("AI 新闻摘要");
@@ -197,11 +186,11 @@ test("visitor can read and copy a bilingual snapshot with sources on a narrow sc
   await brief.getByRole("button", { name: /市场简报/ }).click();
   await brief.getByRole("button", { name: "阅读完整简报" }).click();
   const modal = page.getByRole("dialog");
-  await expect(modal).toContainText("板块对比");
+  await expect(modal).toContainText("资产对比");
   await expect(modal).toContainText("AI 摘要");
   await modal.getByRole("button", { name: "English" }).click();
   await expect(modal).toContainText("Market briefing");
-  await expect(modal).toContainText("3 of 7 assets rose");
+  await expect(modal).toContainText("2 of 3 crypto assets rose");
   await modal.getByRole("button", { name: "Copy briefing" }).click();
   await expect(modal.getByRole("textbox")).toHaveValue(/CoinGecko[\s\S]*https:\/\/example.com\/bitcoin/);
   await expect.poll(() => modal.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
@@ -252,13 +241,29 @@ test("mobile navigation and saved themes work without horizontal page overflow",
   await expect(root).toHaveAttribute("data-theme", "light");
   await brief.getByRole("button", { name: /市场简报/ }).click();
   await expect(brief.locator(".brief-detail")).toBeVisible();
-  await expect(map.locator(".heat-cell")).toHaveCount(assets.length);
+  await expect(map.locator(".heat-cell")).toHaveCount(4);
   await expect.poll(overflow).toBeLessThanOrEqual(1);
   await page.getByRole("navigation", { name: "主导航" }).getByRole("link", { name: "热力图" }).click();
   await expect(page).toHaveURL(/#heatmap$/);
-  await expect(map.getByRole("searchbox")).toBeInViewport();
+  await expect(map.locator(".heat-cell").first()).toBeInViewport();
   await page.getByRole("button", { name: "切换深色主题" }).click();
   await expect(root).toHaveAttribute("data-theme", "dark");
 
   await expect.poll(overflow).toBeLessThanOrEqual(1);
+});
+
+test("main chart fits above the phone navigation and follows the selected quote", async ({ page }) => {
+  await page.setViewportSize({ width:390, height:844 });
+  await openPulse(page);
+  await expect(page.locator(".ohlc-strip")).toBeVisible();
+  const chart = page.locator(".native-chart");
+  const nav = page.getByRole("navigation", { name:"主导航" });
+  await expect.poll(async () => (await chart.boundingBox())!.y + (await chart.boundingBox())!.height
+    - (await nav.boundingBox())!.y).toBeLessThanOrEqual(0);
+  await page.getByRole("button", {name:"跟随 K 线"}).click();
+  await page.reload();
+  await expect(page.getByRole("button", {name:"跟随 K 线"})).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".market-card").filter({hasText:"ETH"}).click();
+  await expect(page.locator(".chart-panel .current-quote strong")).toHaveText("$3,199.00");
+  await expect(page.locator(".market-card.active .coin-price")).toContainText("$3,199.00");
 });

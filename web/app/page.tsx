@@ -133,7 +133,17 @@ export default function Home() {
   const [markets, setMarkets] = useState<MarketCoin[]>([]);
   const [selectedId, setSelectedId] = useState("bitcoin");
   const [compare, setCompare] = useState(false);
-  const overview = useOverview();
+  const snapshot = useOverview();
+  const [follow, setFollow] = useState(false);
+  const gold = markets.find(m => m.id === "gold" && m.symbol === "XAU");
+  const overview = { ...snapshot, data: useMemo(() => {
+    if (!snapshot.data || !gold || gold.is_stale || !Number.isFinite(gold.current_price) || gold.current_price <= 0) return snapshot.data;
+    return { ...snapshot.data, assets: [...snapshot.data.assets, {
+      id: "gold", symbol: "XAU", name: "Gold Spot", sector: "贵金属", current_price: gold.current_price,
+      market_cap: null, total_volume: null, change_1h: null, change_24h: null, change_7d: null,
+      sparkline: [],
+    }] };
+  }, [snapshot.data, gold]) };
   const [assetReady, setAssetReady] = useState(false);
   // Resolve the public link before issuing asset-specific requests.
   const { risk, news } = useAssetDetails(assetReady ? selectedId : null);
@@ -164,6 +174,7 @@ export default function Home() {
   const liquidationStats = useLiquidationStream(assetReady ? selectedId : "");
 
   useEffect(() => {
+    try { setFollow(localStorage.getItem("chainscope-follow-chart") === "1"); } catch {}
     const query = new URLSearchParams(window.location.search);
     const target = publicAssets.find((asset) => asset.symbol === query.get("asset")?.toUpperCase());
     if (target) {
@@ -176,11 +187,24 @@ export default function Home() {
   }, []);
 
   const selectedAsset = publicAssets.find((asset) => asset.id === selectedId)!;
-  const selectedCoin = useMemo(
+  const spot = useMemo(
     () => markets.find((coin) => coin.id === selectedId),
     [markets, selectedId],
   );
   const selectedChartQuote = !compare && chartQuote?.assetId === selectedId ? chartQuote : null;
+  const linked = follow && selectedId !== "gold" && selectedChartQuote && !selectedChartQuote.isProxy
+    && !selectedChartQuote.stale && [selectedAsset.symbol + "/USD", selectedAsset.symbol + "/USDT"].includes(selectedChartQuote.displaySymbol)
+    ? selectedChartQuote : null;
+  // Keep the underlying spot feed and account data independent of the chart display.
+  const selectedCoin: MarketCoin | undefined = linked && spot ? {
+    ...spot, current_price: linked.price, quote_source: linked.provider,
+    quote_currency: linked.displaySymbol.endsWith("/USDT") ? "USDT" : "USD",
+    price_change_percentage_24h: null, last_updated: linked.updatedAt, is_stale: false,
+  } : spot;
+  function toggleFollow() {
+    setFollow(!follow);
+    try { localStorage.setItem("chainscope-follow-chart", follow ? "0" : "1"); } catch {}
+  }
   const chartLabel = selectedChartQuote?.stale ? "上次 K 线报价"
     : selectedChartQuote?.isProxy ? "K 线代理价"
     : selectedId === "gold" ? "历史 K 线" : "K 线最新价";
@@ -315,8 +339,11 @@ export default function Home() {
 
   useEffect(() => {
     void loadMarkets();
-    const marketRefreshTimer = window.setInterval(loadMarkets, MARKET_REFRESH_MS);
+    const reloadVisible = () => { if (!document.hidden) void loadMarkets(); };
+    const marketRefreshTimer = window.setInterval(reloadVisible, MARKET_REFRESH_MS);
+    document.addEventListener("visibilitychange", reloadVisible);
     return () => {
+      document.removeEventListener("visibilitychange", reloadVisible);
       marketRequest.current?.abort();
       marketRequest.current = null;
       window.clearInterval(marketRefreshTimer);
@@ -651,9 +678,9 @@ export default function Home() {
 
       <section className="market-grid" aria-label="核心资产行情">
         {publicAssets.map((asset) => {
-          const quote = markets.find((coin) => coin.id === asset.id);
+          const quote = asset.id === selectedId ? selectedCoin : markets.find((coin) => coin.id === asset.id);
           return quote ? (
-            <MarketCard key={asset.id} coin={quote} active={!compare && asset.id === selectedId}
+            <MarketCard key={asset.id} coin={quote} linked={!!linked && asset.id === selectedId} active={!compare && asset.id === selectedId}
               saved={watchlist.includes(asset.id)} onSelect={openSingle} />
           ) : (
             <button key={asset.id} type="button" className={`market-card missing-quote ${!compare && selectedId === asset.id ? "active" : ""}`}
@@ -684,6 +711,9 @@ export default function Home() {
                     {!user ? "登录后加入自选" : watchlist.includes(selectedCoin.id) ? "★ 已加入自选" : "☆ 加入自选"}
                   </button>
                 )}
+                {selectedId !== "gold" && <button type="button" className="watch-button follow-quote"
+                  aria-pressed={follow} title="选中资产的主报价与 K 线收盘价同步，仅影响本页显示"
+                  onClick={toggleFollow}>跟随 K 线</button>}
                 {selectedId !== "gold" && selectedCoin && (
                   <button type="button" className="watch-button create-alert" onClick={startAlert}
                     disabled={user === undefined || alertsBusy} aria-label={`设置 ${selectedCoin.symbol} 预警`}>
@@ -696,7 +726,9 @@ export default function Home() {
               <strong>{selectedCoin ? formatQuote(selectedCoin.current_price,selectedCoin.quote_currency) : "—"}</strong>
               <span>{selectedId === "gold" ? (selectedCoin ? "XAU/USD 当前参考价" : "XAU/USD 参考价暂缺")
                 : selectedCoin ? `${selectedCoin.symbol}/${selectedCoin.quote_currency || "USD"} · ${selectedCoin.quote_source || "现货"}${selectedCoin.is_stale ? " · 历史快照" : ""}` : "暂无报价"}</span>
-              {selectedChartQuote && <span className="chart-close">{chartLabel} · {selectedChartQuote.displaySymbol} {selectedChartQuote.price.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:4})}</span>}
+              {linked && spot ? <span className="chart-close">现货参考 · {formatQuote(spot.current_price, spot.quote_currency)} {spot.quote_currency}{spot.is_stale ? " · 历史" : ""}</span>
+                : follow && selectedId !== "gold" ? <span className="chart-close">等待 K 线同步 · 当前显示现货</span>
+                : selectedChartQuote && <span className="chart-close">{chartLabel} · {selectedChartQuote.displaySymbol} {selectedChartQuote.price.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:4})}</span>}
             </div>
           </div>
           {watchlistError && <p className="feed-warning" role="alert">{watchlistError}</p>}
@@ -716,7 +748,7 @@ export default function Home() {
           onRetry={risk.retry} unavailable={selectedId === "gold"} />
       </section>}
 
-      <MarketMap feed={overview} onOpen={jumpToChart} />
+      <MarketMap feed={overview} onOpen={jumpToChart} markets={markets} />
       <Radar feed={overview} risk={currentRisk} onOpen={jumpToChart} />
       <DerivativesPanel
         snapshot={risk.data?.market_context ?? null}

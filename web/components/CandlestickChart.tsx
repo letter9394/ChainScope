@@ -68,6 +68,8 @@ interface IndicatorSeriesRefs {
 export interface LatestChartQuote {
   assetId: string;
   price: number;
+  provider: string;
+  updatedAt: string;
   displaySymbol: string;
   isProxy: boolean;
   stale: boolean;
@@ -487,6 +489,8 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
     onLatestQuoteChange?.({
       assetId,
       price: latest.close,
+      provider: series.provider,
+      updatedAt: series.updated_at,
       displaySymbol: series.display_symbol,
       isProxy: series.is_proxy,
       stale: incrementalStatus !== "live",

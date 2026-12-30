@@ -12,7 +12,6 @@ interface Props {
   symbol: string;
 }
 
-const sectors: Record<string, string> = { 主流: "Majors", 公链: "Networks", 模因: "Meme" };
 const factors: Record<string, string> = {
   volatility: "Annualized volatility", drawdown: "Maximum drawdown", volume: "Volume multiple",
   momentum: "Latest move", funding_rate: "Funding rate", open_interest: "5-minute open interest",
@@ -25,29 +24,24 @@ function timestamp(value: string) {
 
 function digest({ data, risk, news, symbol }: Props, en: boolean) {
   const { moves, up, down, flat } = breadth(data?.assets ?? [], "change_24h");
-  const groups = new Map<string, number[]>();
-  for (const coin of moves) {
-    if (!groups.has(coin.sector)) groups.set(coin.sector, []);
-    groups.get(coin.sector)!.push(coin.change_24h!);
-  }
-  const rows = Array.from(groups, ([label, changes]) => ({
-    name: en ? sectors[label] ?? label : label,
-    mean: changes.reduce((a, b) => a + b, 0) / changes.length, count: changes.length,
-  })).sort((a, b) => b.mean - a.mean);
+  const rows = moves.map(asset => ({ name: asset.symbol, mean: asset.change_24h! }));
+  const gold = data?.assets.find(a => a.id === "gold");
   const strongest = moves[0], weakest = moves.at(-1);
   const summary = [
     en ? "24-hour change unavailable." : "暂无可比较的 24 小时涨跌数据。",
   ];
   if (moves.length) {
     summary[0] = en
-      ? `Over 24 hours, ${up} of ${moves.length} assets rose, ${down} fell and ${flat} were flat.`
-      : `近 24 小时，${moves.length} 个可比币种中，${up} 个上涨，${down} 个下跌，${flat} 个持平。`;
+      ? `Over 24 hours, ${up} of ${moves.length} crypto assets rose, ${down} fell and ${flat} were flat.`
+      : `近 24 小时，${moves.length} 项加密资产中，${up} 个上涨，${down} 个下跌，${flat} 个持平。`;
     if (weakest && strongest.change_24h !== weakest.change_24h) {
       const lead = strongest.symbol + " " + signed(strongest.change_24h);
       const tail = weakest.symbol + " " + signed(weakest.change_24h);
       summary.push(en ? `${lead} led the group and ${tail} ranked last.` : `表现最强的是 ${lead}，最弱的是 ${tail}。`);
     }
   }
+  if (gold) summary.push(en ? "Spot gold · " + gold.current_price.toFixed(2) + " USD per troy ounce (Gold API)."
+    : "现货黄金 " + gold.current_price.toFixed(2) + " 美元 / 金衡盎司（Gold API），不参与涨跌统计。");
   const hourly = breadth(data?.assets ?? [], "change_1h").moves
     .sort((a, b) => Math.abs(b.change_1h!) - Math.abs(a.change_1h!))[0];
   if (hourly && Math.abs(hourly.change_1h!) >= 2) {
@@ -99,14 +93,14 @@ export function BriefReader(props: Props) {
   if (!snapshot) return button;
   const { sources, summary, rows, riskLine, drivers, headlines } = digest(snapshot, en);
   const title = en ? "Market briefing" : "市场简报";
-  const sectorTitle = en ? "Sectors · Equal-weighted 24h returns" : "板块对比 · 24 小时等权平均涨跌幅";
+  const sectorTitle = en ? "Crypto assets · 24h change" : "资产对比 · 24 小时涨跌幅";
   const riskTitle = en ? "Risk score and leading contributors" : "风险评分与主要贡献项";
   const newsTitle = snapshot.symbol + (en ? " · Related coverage" : " · 相关报道");
   const empty = en ? "No matching coverage in this feed." : "当前新闻里没有直接关联的报道。";
   const method = en ? "Rule-based analysis" : "规则摘要";
   const generated = "ChainScope · " + timestamp(snapshot.time);
   const text = [title, generated, method, sources, ...summary,
-    ...(rows.length ? [sectorTitle, ...rows.map(r => `${r.name} (${r.count})  ${signed(r.mean)}`)] : []),
+    ...(rows.length ? [sectorTitle, ...rows.map(r => `${r.name}  ${signed(r.mean)}`)] : []),
     riskTitle, riskLine, ...drivers, newsTitle,
     ...(headlines.length ? headlines.flatMap(h => [h.title, h.note, h.source, h.url]) : [empty]),
   ].filter(Boolean).join("\n");
@@ -132,7 +126,7 @@ export function BriefReader(props: Props) {
           {rows.map(row => {
             const width = Math.abs(row.mean) / Math.max(...rows.map(r => Math.abs(r.mean)), 0.01) * 50;
             return <div className={css.row} key={row.name}>
-              <span>{row.name} <small>({row.count})</small></span>
+              <span>{row.name}</span>
               <div aria-hidden="true"><i style={{ width: width + "%", left: (row.mean < 0 ? 50 - width : 50) + "%",
                 background: row.mean < 0 ? "var(--danger)" : "var(--accent)" }} /></div>
               <b className={row.mean < 0 ? css.negative : row.mean > 0 ? css.positive : undefined}>{signed(row.mean)}</b>

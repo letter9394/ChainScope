@@ -15,6 +15,7 @@ from weakref import WeakKeyDictionary
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
@@ -271,6 +272,8 @@ async def request_observability(request: Request, call_next):
                     },
                 )
                 raise
+    if response.status_code == 200 and request.url.path.startswith("/_next/static/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     response.headers["X-Request-ID"] = request_id
     if request.url.path.startswith("/api/") or response.status_code >= 400:
         request_logger.info(
@@ -1371,4 +1374,4 @@ async def send_test_email(
 
 static_directory = os.getenv("STATIC_DIR")
 if static_directory:
-    app.mount("/", StaticFiles(directory=static_directory, html=True), name="web")
+    app.mount("/", GZipMiddleware(StaticFiles(directory=static_directory, html=True), minimum_size=1024, compresslevel=4), name="web")

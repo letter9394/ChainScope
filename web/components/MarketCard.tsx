@@ -7,6 +7,7 @@ interface MarketCardProps {
   coin: MarketCoin;
   active: boolean;
   saved: boolean;
+  linked?: boolean;
   onSelect: (coinId: string) => void;
 }
 
@@ -64,7 +65,7 @@ function AssetIcon({ id }: { id: string }) {
   );
 }
 
-export function MarketCard({ coin, active, saved, onSelect }: MarketCardProps) {
+export function MarketCard({ coin, active, saved, linked, onSelect }: MarketCardProps) {
   const change = coin.price_change_percentage_24h ?? 0;
   const positive = change >= 0;
   const previousPrice = useRef(coin.current_price);
@@ -92,7 +93,7 @@ export function MarketCard({ coin, active, saved, onSelect }: MarketCardProps) {
           <strong>{coin.symbol}{saved && <i aria-label="已自选"> ★</i>}</strong>
           <span>{coin.name}</span>
         </div>
-        {coin.price_change_percentage_24h == null ? (
+        {linked ? <span className="change linked">K 线</span> : coin.price_change_percentage_24h == null ? (
           <span className="change spot">{coin.id === "gold" ? "现货" : "涨跌暂缺"}</span>
         ) : (
           <span title={coin.change_24h_as_of ? "截至 " + new Date(coin.change_24h_as_of).toLocaleString("zh-CN") : undefined} className={`change ${positive ? "positive" : "negative"}`}>

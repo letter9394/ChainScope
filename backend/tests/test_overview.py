@@ -75,8 +75,8 @@ def test_public_route_batches_quotes_and_reuses_cache(monkeypatch, settings):
     assert data["provider"] == "CoinGecko" and not data["is_stale"]
     assert datetime.fromisoformat(data["updated_at"]).tzinfo is not None
     assets = data["assets"]
-    assert len({coin["id"] for coin in assets}) == 24
-    assert {coin["sector"] for coin in assets} == {"主流", "公链", "DeFi", "AI", "Meme"}
+    assert len({coin["id"] for coin in assets}) == 3
+    assert {coin["sector"] for coin in assets} == {"主流", "公链"}
     assert assets[0] == {
         "id": "bitcoin", "symbol": "BTC", "name": "Bitcoin", "sector": "主流", "current_price": 100,
         "market_cap": 2000, "total_volume": 0, "change_1h": 1, "change_24h": -2.3,
@@ -100,7 +100,7 @@ async def test_backup_matches_by_provider_id_and_does_not_receive_gecko_key(monk
                 return httpx.Response(200, text="not json")
             rows = gecko_quotes()
             if error == "too_few":
-                rows = rows[:14]
+                rows = rows[:1]
             else:
                 for row in rows:
                     row["last_updated"] = "2000-01-01T00:00:00Z"
@@ -113,7 +113,7 @@ async def test_backup_matches_by_provider_id_and_does_not_receive_gecko_key(monk
     result = await overview.get_overview(settings)
     assert hosts == ["primary.example", "api.coinlore.net"]
     assert result.provider == "CoinLore" and not result.is_stale
-    assert len(result.assets) == 24
+    assert len(result.assets) == 3
     assert [asset.id for asset in result.assets[:3]] == ["bitcoin", "ethereum", "solana"]
     btc = result.assets[0]
     assert (btc.current_price, btc.total_volume, btc.market_cap) == (11.25, 4123.5, 21000250.131)
@@ -126,12 +126,13 @@ def test_invalid_optional_data_never_becomes_a_zero_or_a_fabricated_trend():
                    price_change_percentage_1h_in_currency=True, price_change_percentage_7d_in_currency="inf",
                    sparkline_in_7d={"price": [100, None, 105]})
     rows[1]["symbol"] = "BTC"
-    rows[2]["current_price"] = 0
-    rows[3]["last_updated"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     rows.append(rows[-1])
+    with pytest.raises(ValueError):
+        overview._parse(rows, "CoinGecko")
+    rows[1]["symbol"] = "eth"
+    rows.append({**rows[1], "symbol": "DOGE", "id": "dogecoin"})
     assets = overview._parse(rows, "CoinGecko").assets
-    assert len(assets) == 21
-    assert not {"ETH", "SOL", "BNB"}.intersection(coin.symbol for coin in assets)
+    assert [a.symbol for a in assets] == ["BTC", "ETH", "SOL"]
     btc = assets[0]
     assert btc.market_cap is None and btc.total_volume is None and btc.sparkline == []
     assert btc.change_1h is None and btc.change_24h is None and btc.change_7d is None
@@ -176,3 +177,10 @@ async def test_outage_preserves_original_timestamp_then_returns_503_without_data
             await overview.get_overview(settings)
         assert error.value.status_code == 503
     assert len(requests) == 5
+
+
+@pytest.mark.parametrize("field", ["current_price", "last_updated"])
+def test_invalid_quote_is_excluded_from_coverage(field):
+    rows = gecko_quotes()
+    rows[2][field] = 0 if field == "current_price" else (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    assert [a.symbol for a in overview._parse(rows, "CoinGecko").assets] == ["BTC", "ETH"]
