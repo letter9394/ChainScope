@@ -39,6 +39,7 @@ function useAssetResource<T>(
     let disposed = false;
     let current: AbortController | null = null;
     let timeout: number | undefined;
+    let retryTimer: number | undefined;
 
     const refresh = async () => {
       if (current) return;
@@ -53,6 +54,10 @@ function useAssetResource<T>(
         if (!disposed) setState({ assetId, data, failed: false, pending: false });
       } catch {
         if (!disposed) {
+          // One retry for a failed one-shot request. Polling feeds already recover on their own.
+          if (!refreshMs && retryTimer === undefined) {
+            retryTimer = window.setTimeout(refresh, 10_000);
+          }
           setState((prev) => ({
             assetId, data: prev?.assetId === assetId ? prev.data : null, failed: true, pending: false,
           }));
@@ -68,6 +73,7 @@ function useAssetResource<T>(
     return () => {
       disposed = true;
       current?.abort();
+      window.clearTimeout(retryTimer);
       window.clearTimeout(timeout);
       window.clearInterval(timer);
     };

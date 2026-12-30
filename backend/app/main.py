@@ -936,7 +936,9 @@ async def _evaluate_risk_drift_monitor(
 async def _run_risk_drift_monitor(database: Database, settings: Settings) -> None:
     """Keep costly model checks separate from lightweight email retries."""
 
-    await asyncio.sleep(5)
+    # Give the first dashboard visit priority on a cold production instance.
+    # The independent alert scheduler starts immediately and keeps its normal cadence.
+    await asyncio.sleep(90 if settings.chain_scope_env == "production" else 5)
     await _evaluate_risk_drift_monitor(database, settings)
     drift_interval = max(3_600, settings.risk_drift_check_seconds)
     retry_interval = 30 * 60 if email_is_configured(settings) else drift_interval

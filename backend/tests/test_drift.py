@@ -116,11 +116,14 @@ def test_asset_states_include_assets_without_history(tmp_path) -> None:
 
 
 @pytest.mark.anyio
-async def test_email_retry_ticks_do_not_repeat_expensive_drift_checks(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("environment, delay", [("development", 5), ("production", 90)])
+async def test_email_retry_ticks_do_not_repeat_expensive_drift_checks(
+    tmp_path, monkeypatch, environment, delay,
+) -> None:
     database = Database(str(tmp_path / "drift-schedule.db"))
     settings = Settings(
         brevo_api_key="test-key", brevo_sender_email="sender@example.com",
-        risk_drift_check_seconds=2 * 60 * 60,
+        risk_drift_check_seconds=2 * 60 * 60, chain_scope_env=environment,
     )
     clock = [0]
     sleeps = []
@@ -153,6 +156,6 @@ async def test_email_retry_ticks_do_not_repeat_expensive_drift_checks(tmp_path, 
     with pytest.raises(StopScheduler):
         await main_module._run_risk_drift_monitor(database, settings)
 
-    assert evaluations == [5, 7_205]
-    assert retries == [1_805, 3_605, 5_405]
-    assert sleeps == [5, 1_800, 1_800, 1_800, 1_800, 1_800]
+    assert evaluations == [delay, delay + 7_200]
+    assert retries == [delay + 1_800, delay + 3_600, delay + 5_400]
+    assert sleeps == [delay, 1_800, 1_800, 1_800, 1_800, 1_800]

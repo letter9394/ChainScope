@@ -614,6 +614,25 @@ test("isolates subscriptions and retries only the failed feed after switching co
   await expect(page.locator(".risk-panel")).toContainText("仅基础指标");
 });
 
+test("news retries once after a cold start and cancels the old asset timer", async ({ page }) => {
+  await page.clock.install();
+  const calls = { bitcoin: 0, ethereum: 0 };
+  await page.route("**/api/news?*", (route) => {
+    const asset = route.request().url().includes("bitcoin") ? "bitcoin" : "ethereum";
+    calls[asset]++;
+    if (calls[asset] === 1) return json(route, {}, 503);
+    return json(route, { articles: [], analysis_mode: "rules" });
+  });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "重试新闻" })).toBeVisible();
+  await page.getByRole("button", { name: /ETH Ethereum/ }).click();
+  await expect(page.getByRole("button", { name: "重试新闻" })).toBeVisible();
+  await page.clock.fastForward(10_100);
+  await expect(page.getByText("暂时没有相关新闻")).toBeVisible();
+  await page.clock.fastForward(20_100);
+  expect(calls).toEqual({ bitcoin: 1, ethereum: 2 });
+});
+
 test("rejects mismatched risk data and labels a retained score on a failed refresh", async ({ page }) => {
   await page.clock.install();
   let attempt = 0;
