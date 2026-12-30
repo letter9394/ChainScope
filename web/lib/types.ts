@@ -6,12 +6,17 @@ export interface MarketCoin {
   name: string;
   image: string | null;
   current_price: number;
+  quote_source?: string | null;
+  quote_currency?: "USD" | "USDT" | null;
   market_cap: number | null;
   total_volume: number | null;
   price_change_percentage_24h: number | null;
+  change_24h_as_of?: string | null;
   price_change_percentage_7d: number | null;
   last_updated: string | null;
   sparkline: number[];
+  sparkline_source?: string | null;
+  sparkline_currency?: "USD" | "USDT" | null;
   is_stale?: boolean;
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { MarketCoin } from "@/lib/types";
+import { stamp } from "@/lib/pulse";
 
 interface MarketCardProps {
   coin: MarketCoin;
@@ -22,7 +23,13 @@ const priceCurrency = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 
-function Sparkline({ prices }: { prices: number[] }) {
+export function formatQuote(value: number, currency?: string | null) {
+  return currency === "USDT"
+    ? value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : priceCurrency.format(value);
+}
+
+function Sparkline({ prices, source }: { prices: number[]; source: string }) {
   if (prices.length < 2 || !prices.every((value) => Number.isFinite(value) && value > 0)) return null;
   const min = Math.min(...prices);
   const span = Math.max(...prices) - min;
@@ -32,7 +39,9 @@ function Sparkline({ prices }: { prices: number[] }) {
   const up = prices[prices.length - 1] >= prices[0];
   return (
     <svg className="sparkline" viewBox="0 0 90 32" role="img" aria-label="近 7 日价格走势">
-      <polyline fill="none" stroke={up ? "var(--accent)" : "var(--danger)"} strokeWidth="1.5" strokeLinejoin="round" points={points} />
+      <title>{source}</title>
+      <polygon fill={up ? "var(--accent)" : "var(--danger)"} opacity=".08" points={"0,32 " + points + " 90,32"}/>
+      <polyline fill="none" stroke={up ? "var(--accent)" : "var(--danger)"} strokeWidth="1.6" strokeLinejoin="round" points={points} />
     </svg>
   );
 }
@@ -86,19 +95,21 @@ export function MarketCard({ coin, active, saved, onSelect }: MarketCardProps) {
         {coin.price_change_percentage_24h == null ? (
           <span className="change spot">{coin.id === "gold" ? "现货" : "涨跌暂缺"}</span>
         ) : (
-          <span className={`change ${positive ? "positive" : "negative"}`}>
+          <span title={coin.change_24h_as_of ? "截至 " + new Date(coin.change_24h_as_of).toLocaleString("zh-CN") : undefined} className={`change ${positive ? "positive" : "negative"}`}>
             <small>24h </small>{positive ? "+" : ""}{change.toFixed(2)}%
           </span>
         )}
       </div>
       <div className={`coin-price ${tickDirection ? `tick-${tickDirection}` : ""}`}>
-        {priceCurrency.format(coin.current_price)}
-        {coin.sparkline?.length > 1 && <Sparkline prices={coin.sparkline} />}
+        <span>{formatQuote(coin.current_price, coin.quote_currency)}{coin.quote_currency === "USDT" && <small>USDT</small>}</span>
+        {coin.sparkline?.length > 1 && <Sparkline prices={coin.sparkline}
+          source={["近 7 日",coin.sparkline_source,coin.sparkline_currency].filter(Boolean).join(" · ")} />}
       </div>
       <div className="coin-meta">
-        <span>{coin.is_stale ? <b>历史快照</b> : coin.id === "gold" ? "美元 / 金衡盎司"
-          : coin.market_cap ? `市值 ${compactCurrency.format(coin.market_cap)}` : "美元报价"}</span>
-        <span>{coin.id === "gold" ? "XAU/USD" : coin.sparkline?.length > 1 ? "7 日走势" : ""}</span>
+        <span title={coin.market_cap ? "市值 " + compactCurrency.format(coin.market_cap) : undefined}>
+          {coin.is_stale && <b>历史快照 · </b>}{coin.quote_source || "现货"} · {coin.id === "gold" ? "美元 / 金衡盎司" : coin.quote_currency || "USD"}
+        </span>
+        <time dateTime={coin.last_updated ?? undefined} title={coin.last_updated ? new Date(coin.last_updated).toLocaleString("zh-CN") : undefined}>{stamp(coin.last_updated)}</time>
       </div>
     </button>
   );

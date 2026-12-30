@@ -1,0 +1,28 @@
+.launch {grid-column:1/-1;justify-self:start;cursor:pointer;border:1px solid var(--line);color:var(--accent);padding:9px 14px;background:var(--panel-tint);border-radius:8px;font:inherit;font-weight:650}
+.launch:hover {border-color:var(--accent)}
+.reader {position:fixed;inset:0;width:min(630px,94vw);max-height:88dvh;overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:18px;background:var(--surface);color:var(--text);padding:0;z-index:25;font-size:14px;line-height:1.7;box-shadow:0 24px 88px #0004}
+.reader::backdrop {background:rgba(0,10,12,.66);backdrop-filter:blur(4px)}
+.toolbar,.footer {background:var(--surface);display:flex;align-items:center;gap:6px;padding:14px 22px;position:sticky;z-index:1}
+.toolbar {top:0;border-bottom:1px solid var(--line)}
+.toolbar strong {margin-right:auto;font-size:17px}
+.toolbar button,.footer button {font-size:13px;background:none;border:0;border-radius:8px;min-height:34px;padding:5px 10px;cursor:pointer;color:var(--muted)}
+.toolbar button:last-child {font-size:22px;line-height:1}
+.toolbar button[aria-pressed=true],.toolbar button:hover {background:var(--surface-2);color:var(--text)}
+.body {padding:18px 24px}
+.body p {margin:6px 0}
+.body small {color:var(--muted);font-size:12px}
+.body .lead {font-size:16px;font-weight:570;line-height:1.8;margin:14px 0}
+.body section {padding:14px 0 6px;border-top:1px solid var(--line);margin-top:16px}
+.body h3 {font-size:15px;margin:0 0 9px}
+.row {display:grid;grid-template-columns:108px 1fr 76px;align-items:center;gap:10px;min-height:29px;font-size:13px}
+.row div {background:var(--surface-2);position:relative;height:7px;border-radius:4px;overflow:hidden}
+.row div i {position:absolute;height:100%}
+.row b {text-align:right}
+.negative {color:var(--danger)!important}
+.positive {color:var(--accent)}
+.story {margin-top:10px}
+.story a {display:block;color:var(--accent);overflow-wrap:anywhere}
+.footer {bottom:0;border-top:1px solid var(--line);flex-wrap:wrap}
+.footer button {background:var(--accent);color:var(--on-accent);font-weight:650;padding:8px 16px}
+.footer textarea {width:100%;min-height:90px;resize:vertical;background:var(--bg);color:var(--text);font-size:14px}
+@media(max-width:540px){.toolbar,.footer{padding:10px 12px;gap:2px}.toolbar button{padding:5px 7px}.toolbar strong{font-size:15px}.body{padding:14px}.row{grid-template-columns:95px 1fr 63px;gap:6px}}

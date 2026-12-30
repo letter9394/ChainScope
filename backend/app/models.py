@@ -9,13 +9,18 @@ class MarketCoin(BaseModel, allow_inf_nan=False):
     name: str
     image: str | None = None
     current_price: float = Field(gt=0)
+    quote_source: str | None = None
+    quote_currency: Literal["USD", "USDT"] | None = None
     market_cap: float | None = None
     total_volume: float | None = None
     price_change_percentage_24h: float | None = None
+    change_24h_as_of: str | None = None
     price_change_percentage_7d: float | None = None
     last_updated: str | None = None
     is_stale: bool = False
     sparkline: list[float] = Field(default_factory=list)
+    sparkline_source: str | None = None
+    sparkline_currency: Literal["USD", "USDT"] | None = None
 
 
 class HistoryPoint(BaseModel):

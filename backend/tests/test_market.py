@@ -111,6 +111,7 @@ async def test_kraken_snapshot_supports_gold_and_never_invents_a_daily_change(
         result = await client.get_markets()
         assert [coin.symbol for coin in result] == ["BTC", "ETH", "SOL", "XAU"]
         assert [coin.current_price for coin in result] == [50000, 1600, 101.25, 3000]
+        assert {(coin.quote_source, coin.quote_currency) for coin in result[:3]} == {("Kraken Spot", "USD")}
         assert all(coin.price_change_percentage_24h is None for coin in result)
         assert await client.get_markets() == result
     else:
@@ -130,11 +131,37 @@ async def test_invalid_change_does_not_become_zero(monkeypatch: pytest.MonkeyPat
             {"symbol": "BTCUSDT", "lastPrice": "65000", "priceChangePercent": value},
             {"symbol": "ETHUSDT", "lastPrice": "2300", "priceChangePercent": "0"},
             {"symbol": "SOLUSDT", "lastPrice": "110"},
-        ], "test"
+        ], "https://api.binance.us"
 
     monkeypatch.setattr(client, "_get_binance", tickers)
     markets = await client._get_binance_markets()
     assert [coin.price_change_percentage_24h for coin in markets] == [None, 0, None]
+    assert {(coin.quote_source, coin.quote_currency) for coin in markets} == {("Binance.US Spot", "USDT")}
+
+
+@pytest.mark.anyio
+async def test_public_quotes_attribute_market_and_gold_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+
+    async def tickers(*args, **kwargs):
+        return [
+            {"id": coin_id, "name": coin_id, "symbol": symbol, "current_price": 100,
+             "sparkline_in_7d": {"price": [90, 94, 100]}}
+            for coin_id, symbol in (("bitcoin", "btc"), ("ethereum", "eth"), ("solana", "sol"))
+        ]
+
+    async def gold(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"price": 3750, "updatedAt": datetime.now(UTC).isoformat()})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(client, "_get", tickers)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(gold), **kw))
+    result = await client.get_markets()
+    assert [coin.quote_currency for coin in result] == ["USD"] * 4
+    assert [coin.quote_source for coin in result] == ["CoinGecko"] * 3 + ["Gold API"]
+    assert all(c.sparkline_source == "CoinGecko" and c.sparkline_currency == "USD" for c in result[:3])
+    cache.clear()
 
 
 def test_binance_timestamp_is_normalized_to_iso_utc() -> None:
@@ -531,6 +558,96 @@ def _kraken_rows(count: int, seconds: int) -> list[list[object]]:
          str(102.25 + i), str(101.75 + i), "2.5", 7]
         for i in range(count)
     ]
+
+
+@pytest.mark.anyio
+async def test_reuse_closed_kraken_candles_without_mixing_usd_and_usdt(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    rows = _kraken_rows(721, 900)
+    # Price of the unfinished bar must not influence either the trend or 24h change.
+    rows[-1][2] = rows[-1][4] = "2000"
+
+    async def kraken(endpoint, params):
+        assert endpoint == "OHLC" and params == {"pair": "XBTUSD", "interval": 15}
+        return {"XXBTZUSD": rows}
+
+    monkeypatch.setattr(client, "_kraken_result", kraken)
+    await client._get_kraken("bitcoin", "15m")
+    quote = MarketCoin(id="bitcoin", name="Bitcoin", symbol="BTC", current_price=1010,
+                       quote_source="Kraken Spot", quote_currency="USD")
+    usdt = quote.model_copy(update={"quote_source": "Binance Spot", "quote_currency": "USDT"})
+    stale = quote.model_copy(update={"is_stale": True})
+    filled, different, cached = client._with_trends([quote, usdt, stale])
+    assert filled.quote_currency == "USD" and filled.current_price == 1010
+    assert filled.sparkline == [float(row[4]) for row in rows[-674:-1:4]]
+    assert len(filled.sparkline) == 169
+    assert filled.sparkline_source == "Kraken Spot" and filled.sparkline_currency == "USD"
+    assert filled.price_change_percentage_24h == pytest.approx(
+        (float(rows[-2][4]) / float(rows[-98][4]) - 1) * 100
+    )
+    assert filled.change_24h_as_of == datetime.fromtimestamp(rows[-1][0], UTC).isoformat()
+    assert different.quote_currency == "USDT" and different.sparkline_currency == "USD"
+    assert different.price_change_percentage_24h is None and different.change_24h_as_of is None
+    assert cached.is_stale and not cached.sparkline and cached.price_change_percentage_24h is None
+    assert not quote.sparkline and quote.price_change_percentage_24h is None
+    cache.clear()
+
+
+@pytest.mark.parametrize("problem", ["stale", "incomplete", "gap", "future"])
+def test_inconsistent_kraken_trends_cannot_create_daily_changes(problem: str) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    rows = _kraken_rows(721, 900)
+    if problem == "stale":
+        rows.pop()
+    elif problem == "incomplete":
+        rows = rows[-97:]
+    elif problem == "future":
+        for row in rows:
+            row[0] += 900
+    else:
+        rows.pop(-40)
+    client._remember_trend("bitcoin", rows)
+    assert cache.get(client._key("trend:bitcoin")) is None
+
+
+@pytest.mark.anyio
+async def test_background_trends_do_not_delay_quotes_or_repeat_on_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.clear()
+    client = CoinGeckoClient(Settings())
+    quote = MarketCoin(id="bitcoin", name="Bitcoin", symbol="BTC", current_price=1010,
+                       quote_source="Kraken Spot", quote_currency="USD")
+    calls = []
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    completed = asyncio.Event()
+
+    async def crypto():
+        return [quote]
+
+    async def gold():
+        return None
+
+    async def slow_history(coin_ids):
+        calls.append(coin_ids)
+        started.set()
+        await finish.wait()
+        client._remember_trend("bitcoin", _kraken_rows(721, 900))
+        completed.set()
+
+    monkeypatch.setattr(client, "_get_crypto_markets", crypto)
+    monkeypatch.setattr(client, "_get_gold_market", gold)
+    monkeypatch.setattr(client, "_warm_trends", slow_history)
+    assert await asyncio.wait_for(client.get_markets(), timeout=1) == [quote]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    assert await asyncio.wait_for(client.get_markets(), timeout=1) == [quote]
+    finish.set()
+    await asyncio.wait_for(completed.wait(), timeout=1)
+    result = await client.get_markets()
+    assert len(result[0].sparkline) == 169
+    assert calls == [["bitcoin"]]
+    cache.clear()
 
 
 @pytest.mark.anyio

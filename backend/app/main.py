@@ -49,6 +49,7 @@ from app.services.derivatives import get_derivatives_snapshot
 from app.services.drift import RiskDriftRepository
 from app.services.market import CoinGeckoClient, MarketDataError, SUPPORTED_COINS
 from app.services.news import get_news, translate_news
+from app.services.overview import router as overview_router
 from app.services.notifications import (
     NotificationRepository, NotificationService, email_is_configured,
     email_provider, preference_response,
@@ -143,6 +144,9 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.include_router(overview_router)
+
 
 def _settings_for_request() -> Settings:
     override = app.dependency_overrides.get(get_settings)

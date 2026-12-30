@@ -285,6 +285,36 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
       panes[1]?.setStretchFactor(1.2);
     }
 
+    function syncPalette() {
+      const light = document.documentElement.dataset.theme === "light";
+      const grid = { color: light ? "#e5edef" : "rgba(185,232,215,.08)" };
+      const green = light ? "#078362" : "#32e3a7";
+      const red = light ? "#d3405a" : "#ff5f78";
+      chart.applyOptions({
+        layout: { background: { type: ColorType.Solid, color: light ? "#ffffff" : "#081411" },
+          textColor: light ? "#45616a" : "#a8bdb6" },
+        grid: { vertLines: grid, horzLines: grid },
+      });
+      candles.applyOptions({
+        upColor: green, downColor: red, borderUpColor: green, borderDownColor: red,
+        wickUpColor: light ? green : "#8df5d2", wickDownColor: light ? red : "#ff9aa8",
+        priceLineColor: light ? "#078362b8" : "#65e6beb8",
+      });
+      const amber = light ? "#ae6208" : "#ffd166";
+      const purple = light ? "#803bd5" : "#c98cff";
+      indicators.ma5?.applyOptions({color:amber});
+      indicators.ma10?.applyOptions({color:light ? "#136cd0" : "#54a7ff"});
+      indicators.ma20?.applyOptions({color:purple});
+      indicators.macd?.applyOptions({color:light ? "#027a96" : "#54d8ff"});
+      indicators.macdSignal?.applyOptions({color:amber});
+      indicators.rsi?.applyOptions({color:purple});
+      indicators.bollUpper?.applyOptions({color:amber});
+      indicators.bollLower?.applyOptions({color:amber});
+      indicators.bollMiddle?.applyOptions({color:light ? "#57637b" : "#ffffff94"});
+    }
+    syncPalette();
+    const palette = new MutationObserver(syncPalette);
+    palette.observe(document.documentElement, { attributes:true, attributeFilter:["data-theme"] });
     chartRef.current = chart;
     candleSeriesRef.current = candles;
     volumeSeriesRef.current = volume;
@@ -301,6 +331,7 @@ export function CandlestickChart({ assetId, symbol, onLatestQuoteChange }: Candl
     observer.observe(container);
     return () => {
       observer.disconnect();
+      palette.disconnect();
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.remove();
       chartRef.current = null;

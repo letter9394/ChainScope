@@ -1,11 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { MarketBrief, MarketMap, Radar } from "@/components/MarketPulse";
+import { DashboardNav } from "@/components/DashboardNav";
+import { useOverview } from "@/hooks/useOverview";
 
 import { AlertCenter } from "@/components/AlertCenter";
 import { AccountPanel } from "@/components/AccountPanel";
 import { DerivativesPanel } from "@/components/DerivativesPanel";
-import { MarketCard } from "@/components/MarketCard";
+import { MarketCard, formatQuote } from "@/components/MarketCard";
 import { NewsPanel } from "@/components/NewsPanel";
 import { RiskPanel } from "@/components/RiskPanel";
 import { CandlestickChart, type LatestChartQuote } from "@/components/CandlestickChart";
@@ -52,11 +56,8 @@ import type {
 
 type AlertFeedback = { tone: "success" | "warning" | "error"; message: string };
 
-const priceCurrency = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  maximumFractionDigits: 2,
-});
+const ComparePanel = dynamic(() => import("@/components/ComparePanel").then(mod => mod.ComparePanel),
+  { loading: () => <div className="pulse-empty">正在打开多图对比…</div> });
 
 const publicAssets = [
   { id: "bitcoin", symbol: "BTC", name: "Bitcoin" },
@@ -131,6 +132,8 @@ function evaluationFeedback(result: AlertEvaluationResponse, createdId?: number)
 export default function Home() {
   const [markets, setMarkets] = useState<MarketCoin[]>([]);
   const [selectedId, setSelectedId] = useState("bitcoin");
+  const [compare, setCompare] = useState(false);
+  const overview = useOverview();
   const [assetReady, setAssetReady] = useState(false);
   // Resolve the public link before issuing asset-specific requests.
   const { risk, news } = useAssetDetails(assetReady ? selectedId : null);
@@ -177,11 +180,19 @@ export default function Home() {
     () => markets.find((coin) => coin.id === selectedId),
     [markets, selectedId],
   );
-  const selectedChartQuote = chartQuote?.assetId === selectedId ? chartQuote : null;
+  const selectedChartQuote = !compare && chartQuote?.assetId === selectedId ? chartQuote : null;
   const chartLabel = selectedChartQuote?.stale ? "上次 K 线报价"
     : selectedChartQuote?.isProxy ? "K 线代理价"
     : selectedId === "gold" ? "历史 K 线" : "K 线最新价";
-  const displayedPanelPrice = selectedChartQuote?.price ?? selectedCoin?.current_price;
+  function openSingle(id: string) {
+    setCompare(false);
+    setSelectedId(id);
+  }
+  function jumpToChart(id: string) {
+    openSingle(id);
+    requestAnimationFrame(() => document.getElementById("chart")?.scrollIntoView());
+  }
+  const currentRisk = risk.failed ? null : risk.data;
   const activeAlerts = useMemo(
     () => alertEvents.filter((event) => !event.acknowledged_at),
     [alertEvents],
@@ -605,24 +616,18 @@ export default function Home() {
 
   return (
     <main id="top">
-      <header className="site-header">
-        <a className="brand" href="#top" aria-label="ChainScope 首页">
-          <img src="/icon.svg" width="34" height="34" alt="" />
-          <span>ChainScope</span>
-        </a>
-        <nav aria-label="主导航">
-          <a href="#markets">行情</a>
-          <a href="#news">新闻</a>
-          <a href="#alerts">预警{activeAlerts.length > 0 && <b>{activeAlerts.length}</b>}</a>
-        </nav>
-        <a className="account-link" href="#account">{user === undefined ? "账户" : user ? user.email : "登录 / 注册"}</a>
-      </header>
+      <DashboardNav status={liveMarketStatus} unread={activeAlerts.length}
+        account={user === undefined ? "账户" : user ? user.email : "登录 / 注册"} />
 
       <div className="market-heading" id="markets">
         <h1>市场概览</h1>
-        <ShareAsset key={selectedId} symbol={selectedAsset.symbol} />
-        <div className={`live-status ${liveMarketStatus}`} role="status" aria-live="polite">
-          <i /> {liveMarketStatus === "live" ? "加密行情实时推送" : liveMarketStatus === "connecting" ? "正在连接实时行情" : "15 秒轮询模式"}
+        <div className="view-actions">
+          <button type="button" className="compare-button" aria-pressed={compare} onClick={() => { setChartQuote(null); setCompare(v => !v); }}>
+            <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.4" fill="none" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="13" height="13" rx="2"/><path d="M8 2v12M2 8h12"/>
+            </svg>{compare ? "返回单图" : "多图对比"}
+          </button>
+          <ShareAsset key={selectedId} symbol={selectedAsset.symbol} />
         </div>
       </div>
 
@@ -648,11 +653,11 @@ export default function Home() {
         {publicAssets.map((asset) => {
           const quote = markets.find((coin) => coin.id === asset.id);
           return quote ? (
-            <MarketCard key={asset.id} coin={quote} active={asset.id === selectedId}
-              saved={watchlist.includes(asset.id)} onSelect={setSelectedId} />
+            <MarketCard key={asset.id} coin={quote} active={!compare && asset.id === selectedId}
+              saved={watchlist.includes(asset.id)} onSelect={openSingle} />
           ) : (
-            <button key={asset.id} type="button" className={`market-card missing-quote ${selectedId === asset.id ? "active" : ""}`}
-              aria-pressed={selectedId === asset.id} onClick={() => setSelectedId(asset.id)}>
+            <button key={asset.id} type="button" className={`market-card missing-quote ${!compare && selectedId === asset.id ? "active" : ""}`}
+              aria-pressed={!compare && selectedId === asset.id} onClick={() => openSingle(asset.id)}>
               <strong>{asset.symbol} {asset.name}</strong>
               <span>{loadingMarkets && !marketError ? "正在获取报价…" : asset.id === "gold" ? "现货报价暂缺" : "报价暂缺"}</span>
               <small>查看{asset.id === "gold" ? "黄金" : asset.symbol} K 线 →</small>
@@ -661,6 +666,8 @@ export default function Home() {
         })}
       </section>
 
+      <MarketBrief feed={overview} risk={currentRisk} news={news.data} symbol={selectedAsset.symbol} />
+      {compare ? <div id="chart"><ComparePanel onSelect={openSingle} /></div> :
       <section className="dashboard-grid" id="chart">
         <div className="panel chart-panel">
           <div className="panel-header">
@@ -686,11 +693,10 @@ export default function Home() {
               </div>
             </div>
             <div className="current-quote">
-              <strong>{displayedPanelPrice !== undefined ? priceCurrency.format(displayedPanelPrice) : "—"}</strong>
-              <span>{selectedChartQuote
-                ? `${selectedChartQuote.displaySymbol} · ${chartLabel}`
-                : selectedId === "gold" ? (selectedCoin ? "XAU/USD 当前参考价" : "XAU/USD 参考价暂缺")
-                : selectedCoin ? `${selectedCoin.symbol} / USD${selectedCoin.is_stale ? " · 历史快照" : ""}` : "暂无报价"}</span>
+              <strong>{selectedCoin ? formatQuote(selectedCoin.current_price,selectedCoin.quote_currency) : "—"}</strong>
+              <span>{selectedId === "gold" ? (selectedCoin ? "XAU/USD 当前参考价" : "XAU/USD 参考价暂缺")
+                : selectedCoin ? `${selectedCoin.symbol}/${selectedCoin.quote_currency || "USD"} · ${selectedCoin.quote_source || "现货"}${selectedCoin.is_stale ? " · 历史快照" : ""}` : "暂无报价"}</span>
+              {selectedChartQuote && <span className="chart-close">{chartLabel} · {selectedChartQuote.displaySymbol} {selectedChartQuote.price.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:4})}</span>}
             </div>
           </div>
           {watchlistError && <p className="feed-warning" role="alert">{watchlistError}</p>}
@@ -708,8 +714,10 @@ export default function Home() {
         </div>
         <RiskPanel risk={risk.data} loading={!assetReady || risk.pending} failed={risk.failed}
           onRetry={risk.retry} unavailable={selectedId === "gold"} />
-      </section>
+      </section>}
 
+      <MarketMap feed={overview} onOpen={jumpToChart} />
+      <Radar feed={overview} risk={currentRisk} onOpen={jumpToChart} />
       <DerivativesPanel
         snapshot={risk.data?.market_context ?? null}
         stale={risk.failed}
@@ -724,14 +732,11 @@ export default function Home() {
         coinId={draftCoin}
         onChangeCoin={(id) => {
           setDraftCoin(id);
-          setSelectedId(id);
+          openSingle(id);
         }}
         markets={marketError ? [] : markets}
         risk={risk.failed ? null : risk.data}
-        onViewAsset={(id) => {
-          setSelectedId(id);
-          document.getElementById("chart")?.scrollIntoView();
-        }}
+        onViewAsset={jumpToChart}
         authenticated={Boolean(user)}
         loading={alertsLoading || user === undefined}
         rules={alertRules}

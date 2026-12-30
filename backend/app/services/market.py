@@ -1,5 +1,6 @@
 import asyncio
 import math
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -55,6 +56,14 @@ FALLBACK_COIN_METADATA: dict[str, tuple[str, str]] = {
     "ethereum": ("Ethereum", "https://assets.coingecko.com/coins/images/279/large/ethereum.png"),
     "solana": ("Solana", "https://assets.coingecko.com/coins/images/4128/large/solana.png"),
 }
+_trend_jobs: set[asyncio.Task[None]] = set()
+
+
+@dataclass(frozen=True)
+class _KrakenTrend:
+    as_of: int
+    change_24h: float | None
+    hourly: list[float]
 
 
 class MarketDataError(RuntimeError):
@@ -196,9 +205,72 @@ class CoinGeckoClient:
                 raise MarketDataError("Kraken market data is temporarily unavailable") from exc
             # The public endpoint returns a complete window even for a two-bar refresh.
             cache.set(key, rows, 10)
+            if interval == "15m" and asset_id in SUPPORTED_COINS:
+                self._remember_trend(asset_id, rows)
             return rows
 
         return await shared_read(key, fetch)
+
+    def _remember_trend(self, coin_id: str, rows: list[list[Any]]) -> None:
+        # Only use closed, consecutive candles. The last entry is still trading:
+        # its open timestamp is the close time of the previous candle.
+        step = 900
+        as_of = int(rows[-1][0])
+        now = int(datetime.now(UTC).timestamp())
+        if as_of != now // step * step or len(rows) < 98:
+            return
+        closed = rows[-674:-1]
+        if any(int(bar[0]) != as_of - index * step for index, bar in enumerate(reversed(closed), 1)):
+            return
+        change = _daily_change((float(closed[-1][4]) / float(closed[-97][4]) - 1) * 100)
+        # 169 hourly closes span seven whole days, including both endpoints.
+        hourly = [float(row[4]) for row in closed[::4]] if len(closed) == 673 else []
+        cache.set(self._key(f"trend:{coin_id}"), _KrakenTrend(as_of, change, hourly), as_of + step - now)
+
+    async def _warm_trends(self, coin_ids: list[str]) -> None:
+        for coin_id in coin_ids:
+            # Give chart requests priority. One sequential pass, sharing any
+            # already in-flight or recently fetched 15m OHLC with the chart.
+            await asyncio.sleep(1.1)
+            if cache.get(self._key("kraken:cooldown")):
+                return
+            if cache.get(self._key(f"trend:{coin_id}")) is not None:
+                continue
+            try:
+                await self._get_kraken(coin_id, "15m")
+            except MarketDataError:
+                continue
+
+    def _with_trends(self, markets: list[MarketCoin]) -> list[MarketCoin]:
+        result = []
+        missing = []
+        for market in markets:
+            if market.is_stale or market.sparkline or not market.quote_source or market.id not in SUPPORTED_COINS:
+                result.append(market)
+                continue
+            trend = cache.get(self._key(f"trend:{market.id}"))
+            if trend is None:
+                missing.append(market.id)
+                result.append(market)
+                continue
+            update: dict[str, Any] = {}
+            if trend.hourly:
+                update.update(sparkline=trend.hourly, sparkline_source="Kraken Spot", sparkline_currency="USD")
+            # Never use a Kraken/USD movement to trigger a USDT price alert.
+            if (market.quote_source == "Kraken Spot" and market.quote_currency == "USD"
+                    and market.price_change_percentage_24h is None and trend.change_24h is not None):
+                update.update(
+                    price_change_percentage_24h=trend.change_24h,
+                    change_24h_as_of=datetime.fromtimestamp(trend.as_of, UTC).isoformat(),
+                )
+            result.append(market.model_copy(update=update))
+        throttle = self._key("trend:scheduled")
+        if missing and not cache.get(throttle) and not cache.get(self._key("kraken:cooldown")):
+            cache.set(throttle, True, 120)
+            task = asyncio.create_task(self._warm_trends(missing))
+            _trend_jobs.add(task)
+            task.add_done_callback(_trend_jobs.discard)
+        return result
 
     async def _get_massive(self, path: str, params: dict[str, Any]) -> Any:
         try:
@@ -265,7 +337,7 @@ class CoinGeckoClient:
             raise MarketDataError("Market snapshot timed out") from crypto_markets
         if isinstance(crypto_markets, BaseException):
             raise crypto_markets
-        return [*crypto_markets, *([gold_market] if gold_market is not None else [])]
+        return [*self._with_trends(crypto_markets), *([gold_market] if gold_market is not None else [])]
 
     async def _get_crypto_markets(self) -> list[MarketCoin]:
         cache_key = self._key("markets:usd:crypto")
@@ -313,6 +385,7 @@ class CoinGeckoClient:
                 name=item["name"],
                 image=item.get("image"),
                 current_price=float(item["current_price"]),
+                quote_source="CoinGecko", quote_currency="USD",
                 market_cap=item.get("market_cap"),
                 total_volume=item.get("total_volume"),
                 price_change_percentage_24h=_daily_change(item.get("price_change_percentage_24h")),
@@ -320,6 +393,8 @@ class CoinGeckoClient:
                 last_updated=item.get("last_updated"),
                 sparkline=item["sparkline_in_7d"].get("price", [])
                 if isinstance(item.get("sparkline_in_7d"), dict) else [],
+                sparkline_source="CoinGecko" if item.get("sparkline_in_7d") else None,
+                sparkline_currency="USD" if item.get("sparkline_in_7d") else None,
             )
             for item in payload
             if isinstance(item, dict) and item.get("id") in SUPPORTED_COINS and item.get("current_price") is not None
@@ -330,7 +405,7 @@ class CoinGeckoClient:
 
     async def _get_binance_markets(self) -> list[MarketCoin]:
         try:
-            payload, _ = await self._get_binance(
+            payload, base_url = await self._get_binance(
                 "/api/v3/ticker/24hr",
                 {"symbols": '["BTCUSDT","ETHUSDT","SOLUSDT"]'},
             )
@@ -356,6 +431,8 @@ class CoinGeckoClient:
                         name=name,
                         image=image,
                         current_price=float(item["lastPrice"]),
+                        quote_source="Binance.US Spot" if "binance.us" in base_url else "Binance Spot",
+                        quote_currency="USDT",
                         total_volume=item.get("quoteVolume"),
                         price_change_percentage_24h=_daily_change(item.get("priceChangePercent")),
                         last_updated=datetime_from_milliseconds(item.get("closeTime")),
@@ -385,6 +462,7 @@ class CoinGeckoClient:
             markets.append(MarketCoin(
                 id=coin_id, symbol=symbol, name=name, image=image,
                 current_price=float(ticker["c"][0]), last_updated=requested,
+                quote_source="Kraken Spot", quote_currency="USD",
             ))
         return markets
 
@@ -409,6 +487,7 @@ class CoinGeckoClient:
                 symbol="XAU",
                 name="Gold Spot",
                 current_price=price,
+                quote_source="Gold API", quote_currency="USD",
                 last_updated=payload.get("updatedAt"),
             )
             cache.set(cache_key, market, self.settings.gold_cache_seconds)

@@ -1,0 +1,123 @@
+.compare {
+  margin: 16px 0;
+  min-width: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.toolbar, .periods, .modes, .caption, .card header, .card footer, .summary, .dates {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.toolbar {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.toolbar h2 { margin: 0 6px 0 0; font-size: 17px; letter-spacing: -.025em; }
+.compare button {
+  color: var(--muted);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.compare button:disabled { color: var(--muted); opacity: .65; cursor: wait; }
+.compare button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.periods { margin-left: auto; gap: 3px; }
+.modes { border-radius: 10px; padding: 3px; background: var(--bg); gap: 1px; }
+.modes button { padding: 7px 11px; }
+.modes button[aria-pressed=true] { color: var(--text); background: var(--surface-2); }
+.periods button[aria-pressed=true] { color: var(--accent); background: #65e6be14; border-color: #65e6be4d; }
+.compare .refresh, .empty button { border-color: var(--line); color: var(--accent); }
+.caption, .card footer, .dates { justify-content: space-between; color: var(--muted); font-size: 11px; }
+.caption { margin: 12px 3px; line-height: 1.6; row-gap: 2px; }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.card {
+  min-width: 0;
+  padding: 14px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.card header strong { font-size: 14px; line-height: 1.4; }
+.card header i { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; vertical-align: 1px; }
+.card header b { color: var(--warning); background: #ffc66c10; border-radius: 5px; font-size: 10px; padding: 4px 6px; }
+.card header button { margin-left: auto; padding: 7px 8px; color: var(--accent); }
+.summary { min-height: 32px; margin: 5px 0 12px; }
+.summary strong { font-size: clamp(19px, 2vw, 24px); letter-spacing: -.035em; }
+.summary b { font-size: 13px; font-weight: 650; }
+.summary span { margin-left: auto; font-size: 11px; color: var(--muted); }
+.card footer { min-height: 0; flex-direction: row; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line); line-height: 1.55; row-gap: 3px; }
+.compare p { color: var(--muted); margin: 12px 3px 0; font-size: 11px; line-height: 1.75; }
+.plot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: 6px 8px;
+}
+.surface {
+  position: relative;
+  height: 158px;
+  min-width: 0;
+  cursor: crosshair;
+  background: linear-gradient(180deg, #0001, transparent);
+  touch-action: pan-y;
+  user-select: none;
+}
+.surface svg { width: 100%; height: 100%; display: block; }
+.surface i {
+  position: absolute;
+  background: var(--text);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px #fff2;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.axis {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+}
+.dates { font-size: 10px; }
+.empty { display: grid; place-content: center; justify-items: center; gap: 14px; min-height: 200px; color: var(--muted); font-size: 13px; }
+@media (max-width: 900px) {
+  .card { padding: 12px; }
+  .toolbar { padding: 10px; }
+  .periods button { padding: 9px; }
+}
+@media (max-width: 760px) {
+  .grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .toolbar h2 { font-size: 15px; }
+  .toolbar { justify-content: space-between; gap: 8px 4px; }
+  .periods { margin-left: 0; order: 3; flex: 1 0 100%; }
+  .periods button { flex: 1; padding: 10px 4px; }
+  .modes button { padding: 8px 7px; }
+  .compare .refresh { padding: 10px 7px; }
+  .caption { margin: 9px 2px; }
+  .card header { gap: 5px; }
+  .summary { gap: 5px; }
+  .summary b { font-size: 12px; }
+  .summary span { font-size: 10px; }
+  .surface { height: 142px; }
+  .card footer { font-size: 10px; }
+}
+@media (max-width: 400px) {
+  .toolbar h2 { flex: 1 0 100%; padding-left: 3px; }
+  .surface { height: 128px; }
+  .dates { font-size: 9px; gap: 3px; }
+}

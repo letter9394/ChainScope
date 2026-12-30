@@ -19,6 +19,35 @@ test("snapshot refresh updates metadata and membership without rolling back a mo
   expect(mergeMarketSnapshot([{ ...bitcoin, is_stale: true }], [newer])).toEqual([newer]);
 });
 
+test("retains the quote currency and venue when a slower REST feed fills in dollar history", () => {
+  const live = {
+    ...bitcoin, current_price: 84_150, quote_currency: "USDT" as const, quote_source: "Binance Spot",
+    last_updated: new Date(now).toISOString(), streaming: true, is_stale: false,
+  };
+  const snapshot: MarketCoin = {
+    ...bitcoin, quote_currency: "USD", quote_source: "Kraken Spot",
+    change_24h_as_of: new Date(now - 900_000).toISOString(), price_change_percentage_24h: -1.5,
+    sparkline: [82_000, 83_000, 84_000], sparkline_source: "Kraken Spot", sparkline_currency: "USD",
+  };
+  const [combined] = mergeMarketSnapshot([live], [snapshot]);
+  expect(combined).toMatchObject({
+    current_price: live.current_price, price_change_percentage_24h: live.price_change_percentage_24h,
+    quote_currency: "USDT", quote_source: "Binance Spot", is_stale: false,
+    sparkline: snapshot.sparkline, sparkline_source: "Kraken Spot", sparkline_currency: "USD",
+  });
+  expect(combined.change_24h_as_of).toBeUndefined();
+  const newer = { ...snapshot, last_updated: new Date(now + 10_000).toISOString() };
+  expect(mergeMarketSnapshot([combined], [{ ...newer, is_stale: true }])[0]).toMatchObject({
+    current_price: live.current_price, quote_currency: "USDT", quote_source: "Binance Spot", is_stale: false,
+  });
+  expect(mergeMarketSnapshot([combined], [newer])).toEqual([newer]);
+  const [cached] = mergeMarketSnapshot([{ ...newer, is_stale: true }], [live]);
+  expect(cached).toMatchObject({
+    quote_currency: "USD", quote_source: "Kraken Spot", is_stale: true,
+    change_24h_as_of: snapshot.change_24h_as_of,
+  });
+});
+
 async function openDashboard(page: Page, markets: () => Promise<MarketCoin[]>) {
   const streams: WebSocketRoute[] = [];
   await page.clock.install({ time: new Date(now - 60_000) });

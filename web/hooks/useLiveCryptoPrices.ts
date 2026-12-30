@@ -31,15 +31,21 @@ export function mergeMarketSnapshot(current: MarketCoin[], incoming: MarketCoin[
     if (!previous) return snapshot;
     const time = quoteTime(snapshot);
     const previousTime = quoteTime(previous);
-    if (time > previousTime || (time === previousTime && !previous.streaming)) return snapshot;
+    const live = previous.streaming && !previous.is_stale;
+    if (!(snapshot.is_stale && live) && (time > previousTime || (time === previousTime && !live))) return snapshot;
 
+    // A quote travels with its source, unit and change window. Historical metadata
+    // (including an independently attributed sparkline) can still be refreshed.
     return {
       ...snapshot,
       current_price: previous.current_price,
+      quote_source: previous.quote_source,
+      quote_currency: previous.quote_currency,
       price_change_percentage_24h: previous.price_change_percentage_24h,
+      change_24h_as_of: previous.change_24h_as_of,
       last_updated: previous.last_updated,
       streaming: previous.streaming,
-      is_stale: previous.streaming ? false : previous.is_stale || snapshot.is_stale,
+      is_stale: live ? false : previous.is_stale || snapshot.is_stale,
     };
   });
 }
@@ -69,7 +75,10 @@ function applyTicker(current: QuotedMarket[], tick: NonNullable<ReturnType<typeo
   const previous = current.find((market) => market.id === asset.id);
   const quote = {
     current_price: price,
+    quote_source: "Binance Spot",
+    quote_currency: "USDT" as const,
     price_change_percentage_24h: change,
+    change_24h_as_of: null,
     last_updated: new Date(time).toISOString(),
     is_stale: false,
     streaming: true,

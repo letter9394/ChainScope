@@ -122,6 +122,9 @@ async function apiVoidRequest(path: string, init: RequestInit): Promise<void> {
   }
 }
 
+export const getOverview = (signal?: AbortSignal) =>
+  apiRequest<import("./pulse").Overview>("/api/overview", signal);
+
 export const getMarkets = (signal?: AbortSignal) =>
   apiRequest<MarketCoin[]>("/api/markets", signal);
 
