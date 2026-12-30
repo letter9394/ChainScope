@@ -16,7 +16,7 @@ const assets: Asset[] = [
   change_1h: Number(hour), change_24h: day === null ? null : Number(day), change_7d: Number(week), sparkline: [],
 }));
 
-async function openPulse(page: Page, offline = false) {
+async function openPulse(page: Page, offline = false, url = "/") {
   const now = new Date().toISOString();
   const state = { offline, stale: false, reads: 0 };
   const core = assets.slice(0, 3);
@@ -75,12 +75,12 @@ async function openPulse(page: Page, offline = false) {
     });
     return reply({}, 401);
   });
-  await page.goto("/");
+  await page.goto(url);
   const map = page.getByRole("region", { name: "市场热力图" });
   const radar = page.getByRole("region", { name: "异动雷达" });
   const brief = page.getByRole("region", { name: "今日市场简报" });
   if (!offline) await expect(map.locator(".heat-cell")).toHaveCount(assets.length);
-  await expect(page.locator(".risk-title")).toContainText("BTC");
+  await expect(page.locator(".risk-title")).toContainText(url.includes("asset=ETH") ? "ETH" : "BTC");
   return { state, map, radar, brief };
 }
 
@@ -207,6 +207,38 @@ test("visitor can read and copy a bilingual snapshot with sources on a narrow sc
   await expect.poll(() => modal.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await page.keyboard.press("Escape");
   await expect(modal).toHaveCount(0);
+});
+
+test("mobile navigation follows replaced news and guest alert panels", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPulse(page, false, "/?asset=ETH");
+  const active = page.locator("nav [aria-current]");
+  await expect(active).toHaveAttribute("href", "#top");
+  await page.locator(".market-card").filter({ hasText: "SOL" }).click();
+  await expect(page.locator(".risk-title")).toContainText("SOL");
+  for (const hash of ["#heatmap", "#radar", "#news", "#alerts", "#top"]) {
+    await page.locator('nav a[href="' + hash + '"]').click();
+    await expect(active).toHaveAttribute("href", hash);
+  }
+});
+
+test("direct radar links survive layout shifts until the visitor interacts", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { radar } = await openPulse(page, false, "/#radar");
+  const top = () => radar.evaluate(el => Math.round(el.getBoundingClientRect().top));
+  const chart = page.locator("#chart");
+  await chart.evaluate(el => { el.style.paddingBottom = "570px"; });
+  await expect.poll(top).toBe(20);
+  await expect(page.locator("nav [aria-current]")).toHaveAttribute("href", "#radar");
+  await page.locator('nav a[href="#heatmap"]').click();
+  await chart.evaluate(el => { el.style.paddingBottom = "280px"; });
+  await expect(page.locator("nav [aria-current]")).toHaveAttribute("href", "#heatmap");
+  await expect(page.locator("#heatmap h2")).toBeInViewport();
+  await page.keyboard.press("End");
+  await expect(page.locator("footer")).toBeInViewport();
+  await chart.evaluate(el => { el.style.paddingBottom = "290px"; });
+  await expect(page.locator("nav [aria-current]")).toHaveAttribute("href", "#alerts");
+  await expect(page.locator("footer")).toBeInViewport();
 });
 
 test("mobile navigation and saved themes work without horizontal page overflow", async ({ page }) => {

@@ -16,19 +16,52 @@ export function DashboardNav({ status, unread, account }: {
   const [light, setLight] = useState(false);
   useEffect(() => {
     try { setLight(localStorage.getItem("chainscope-theme") === "light"); } catch {}
-    const targets = links.map(([id]) => document.getElementById(id));
     let frame = 0;
     function update() {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        const index = targets.reduce((last, el, i) => el && el.getBoundingClientRect().top <= innerHeight*0.34 ? i : last, 0);
-        setActive(links[index][0]);
+        // Changing assets or signing in replaces the news and alert elements.
+        let section = "top";
+        for (const [id] of links) {
+          const el = document.getElementById(id);
+          if (el && el.getBoundingClientRect().top <= innerHeight * 0.34) section = id;
+        }
+        setActive(section);
       });
     }
-    update();
+    // Charts and risk metrics can move a linked section while loading.
+    // Follow only the current destination, yielding immediately to input.
+    let followUntil = 0;
+    const stop = () => { followUntil = 0; };
+    const inputEvents = ["pointerdown", "touchstart", "wheel", "keydown"];
+    for (const event of inputEvents) window.addEventListener(event, stop, { passive: true });
+    function onLayout() {
+      const id = window.location.hash.slice(1);
+      if (performance.now() < followUntil && (id === "brief" || links.some(([target]) => target === id))) {
+        document.getElementById(id)?.scrollIntoView({ block: "start", behavior: "instant" });
+      }
+      update();
+    }
+    function followLink() {
+      followUntil = performance.now() + 20_000;
+      onLayout();
+    }
+    const main = document.getElementById("top");
+    const observer = new ResizeObserver(onLayout);
+    if (main) observer.observe(main);
+    followLink();
+    window.addEventListener("hashchange", followLink);
     window.addEventListener("scroll", update, { passive: true });
-    return () => { cancelAnimationFrame(frame); window.removeEventListener("scroll", update); };
+    window.addEventListener("resize", update);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      window.removeEventListener("hashchange", followLink);
+      for (const event of inputEvents) window.removeEventListener(event, stop);
+      window.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
   }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = light ? "light" : "dark";
